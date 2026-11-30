@@ -1,8 +1,14 @@
 """Analyze ordered directories and atomically publish an offline HTML report."""
 
 import tomllib
+from collections.abc import Callable
+from concurrent.futures import BrokenExecutor
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import fields
+from functools import partial
 from importlib import metadata
+from multiprocessing import get_context
+from os import cpu_count
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Annotated
@@ -10,6 +16,7 @@ from typing import Annotated
 import typer
 
 from scb_check.commands.validation import ensure_files_parsed
+from scb_check.config import Config
 from scb_check.config import config_sha256
 from scb_check.config import load_config
 from scb_check.logging import configure_logging
@@ -21,6 +28,7 @@ from scb_check.pipeline import analyze
 from scb_check.reporting.plot import read_report_data
 from scb_check.reporting.plot import render_trend_html
 from scb_check.reporting.score import compute_report
+from scb_check.reporting.score import serialize_report
 from scb_check.reporting.trend import build_aligned_trend
 
 
@@ -81,6 +89,17 @@ def report(  # noqa: PLR0913
             ),
         ),
     ] = None,
+    jobs: Annotated[
+        int,
+        typer.Option(
+            "--jobs",
+            min=0,
+            help=(
+                "Analyse up to N snapshots at once in separate processes; "
+                "0 uses every available CPU."
+            ),
+        ),
+    ] = 0,
     verbosity: Annotated[
         int,
         typer.Option(
@@ -105,15 +124,23 @@ def report(  # noqa: PLR0913
         )
         reused = {} if reuse is None else _reusable_snapshots(reuse, provenance)
         _log_reuse(sources, reused)
+        pending = tuple(path for path in _unique_paths(sources) if path not in reused)
+        workers = min((cpu_count() or 1) if jobs == 0 else jobs, len(pending))
+        # A partial of a module-level function pickles into spawned workers.
+        analyse = partial(
+            _analyse_snapshot,
+            config=config,
+            include_all=include_all,
+            disable_sg=disable_sg,
+        )
+        known = reused
+        if workers > 1:
+            known = reused | _analyse_in_parallel(
+                pending, analyse, workers=workers, verbosity=verbosity
+            )
 
         def load_snapshot(path: Path) -> Report:
-            if path in reused:
-                return reused[path]
-            result = analyze(
-                path, config, include_all=include_all, disable_sg=disable_sg
-            )
-            ensure_files_parsed(result, path)
-            return compute_report(result)
+            return known[path] if path in known else analyse(path)
 
         trend = build_aligned_trend(steps, sources, load_snapshot)
         html = render_trend_html(trend, full=full, provenance=provenance)
@@ -122,6 +149,58 @@ def report(  # noqa: PLR0913
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=2) from exc
     typer.echo(f"Wrote {output.resolve()}")
+
+
+def _analyse_snapshot(
+    path: Path, *, config: Config, include_all: bool, disable_sg: bool
+) -> Report:
+    """Analyse one snapshot into a plain report; no IR or native trees cross processes."""
+    result = analyze(path, config, include_all=include_all, disable_sg=disable_sg)
+    ensure_files_parsed(result, path)
+    return serialize_report(compute_report(result))
+
+
+def _analyse_in_parallel(
+    paths: tuple[Path, ...],
+    analyse: Callable[[Path], Report],
+    *,
+    workers: int,
+    verbosity: int,
+) -> dict[Path, Report]:
+    """Analyse `paths` in spawned workers; raise the earliest failure in input order."""
+    get_logger(__name__).info(
+        "analysing %d snapshot directories in %d processes", len(paths), workers
+    )
+    # Spawn, not fork: forking a process that may hold threads is unsafe on macOS.
+    with ProcessPoolExecutor(
+        max_workers=workers,
+        mp_context=get_context("spawn"),
+        initializer=configure_logging,
+        initargs=(verbosity,),
+    ) as pool:
+        futures = [pool.submit(analyse, path) for path in paths]
+        try:
+            return {
+                path: future.result()
+                for path, future in zip(paths, futures, strict=True)
+            }
+        except BrokenExecutor as exc:
+            raise OSError(
+                "a snapshot worker process stopped unexpectedly; "
+                "retry with a lower --jobs value"
+            ) from exc
+        finally:
+            # No-op after success; after a failure, skip snapshots not yet started.
+            pool.shutdown(cancel_futures=True)
+
+
+def _unique_paths(sources: tuple[SnapshotSeries, ...]) -> tuple[Path, ...]:
+    """Return each declared directory once, in first-declared order."""
+    return tuple(
+        dict.fromkeys(
+            path for source in sources for path in source.paths if path is not None
+        )
+    )
 
 
 def _load_inputs(

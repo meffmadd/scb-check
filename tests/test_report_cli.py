@@ -52,8 +52,10 @@ HEADLINES = [
 
 
 def _invoke(paths: tuple[Path, ...], *options: str) -> Result:
+    """Run in-process unless `--jobs` is given: monkeypatches never reach workers."""
+    jobs = () if "--jobs" in options else ("--jobs", "1")
     return CliRunner().invoke(
-        main, ["report", *(str(path) for path in paths), *options]
+        main, ["report", *(str(path) for path in paths), *options, *jobs]
     )
 
 
@@ -881,4 +883,117 @@ def test_reuse_refuses_unusable_previous_reports(
     assert diagnostic in result.stderr
     assert "previous.html" in result.stderr
     assert analysed == []
+    assert not Path("report.html").exists()
+
+
+# Worker processes do not see monkeypatches, so parallel tests use real analysis
+# with --disable-sg and compare against the in-process --jobs 1 artifact.
+
+
+def _default_jobs(paths: tuple[Path, ...], *options: str) -> Result:
+    return CliRunner().invoke(
+        main, ["report", *(str(path) for path in paths), *options]
+    )
+
+
+@pytest.mark.parametrize("jobs", [None, "0", "2"])
+def test_parallel_report_matches_sequential_report(
+    roots: tuple[Path, ...], jobs: str | None
+) -> None:
+    """The default and explicit job counts publish the --jobs 1 artifact byte for byte."""
+    inputs = (roots[2], roots[0], roots[1], roots[0])
+    assert _invoke(inputs, "--disable-sg", "--full").exit_code == 0
+    options = ("--disable-sg", "--full", "--output", "many.html")
+    result = (
+        _default_jobs(inputs, *options)
+        if jobs is None
+        else _invoke(inputs, *options, "--jobs", jobs)
+    )
+    assert result.exit_code == 0, result.output
+    assert Path("many.html").read_bytes() == Path("report.html").read_bytes()
+    assert _payload(Path("many.html"))["paths"] == [str(path) for path in inputs]
+
+
+@pytest.mark.usefixtures("roots")
+def test_parallel_manifest_keeps_declared_order_gaps_and_repetitions(
+    tmp_path: Path,
+) -> None:
+    """Values, gaps and comparisons follow the manifest, not completion order."""
+    manifest = tmp_path / "comparison.toml"
+    manifest.write_text(
+        'steps = ["a", "b", "c"]\n'
+        '[series.full]\n"a" = "third"\n"b" = "first"\n"c" = "second"\n'
+        '[series.sparse]\n"a" = "second"\n"c" = "second"\n',
+        encoding="utf-8",
+    )
+    options = ("--manifest", str(manifest), "--disable-sg", "--full")
+    assert _invoke((), *options, "--output", "one.html").exit_code == 0
+    result = _default_jobs((), *options, "--output", "many.html")
+    assert result.exit_code == 0, result.output
+    assert Path("many.html").read_bytes() == Path("one.html").read_bytes()
+    full, sparse = _document(Path("many.html"))["runs"]
+    loc = {
+        run["name"]: next(
+            item for item in run["series"] if item["metric"] == "verbosity.total_loc"
+        )
+        for run in (full, sparse)
+    }
+    assert loc["full"]["values"] == [2, 1, 3]
+    assert loc["full"]["differences"] == [None, -1, 2]
+    assert loc["sparse"]["values"] == [3, None, 3]
+    assert loc["sparse"]["differences"] == [None, None, None]
+
+
+@pytest.mark.parametrize(
+    ("failing", "reported"),
+    [((0, 2), 0), ((1, 2), 1), ((2,), 2)],
+)
+def test_parallel_unusable_snapshot_reports_earliest_and_publishes_nothing(
+    roots: tuple[Path, ...],
+    failing: tuple[int, ...],
+    reported: int,
+) -> None:
+    """The earliest unusable input in declared order fails the whole report."""
+    for position in failing:
+        source = roots[position] / "sample.py"
+        if position == reported:
+            source.unlink()
+        else:
+            source.write_text("# scbc ignore[unknown-rule]\nvalue = 1\n")
+    output = Path("report.html")
+    output.write_text("existing artifact", encoding="utf-8")
+    result = _invoke(roots, "--disable-sg", "--jobs", "3")
+    assert result.exit_code == 2
+    assert str(roots[reported]) in result.stderr
+    assert "unknown" not in result.stderr
+    assert result.stdout == ""
+    assert output.read_text("utf-8") == "existing artifact"
+    assert not list(Path.cwd().glob(".report.html.*.tmp"))
+
+
+def test_parallel_reuse_only_analyses_missing_snapshots(
+    roots: tuple[Path, ...], tmp_path: Path
+) -> None:
+    """Reused paths keep their previous snapshot; the rest come from the pool."""
+    fourth = tmp_path / "fourth"
+    fourth.mkdir()
+    (fourth / "sample.py").write_text("value = 1\n" * 4, encoding="utf-8")
+    inputs = (*roots, fourth)
+    assert _invoke(inputs, "--disable-sg", "--output", "fresh.html").exit_code == 0
+    assert _invoke(roots[:2], "--disable-sg", "--output", "old.html").exit_code == 0
+    # Not fingerprinted: a reused directory keeps its old report even if it changes.
+    (roots[0] / "sample.py").write_text("value = 1\n" * 7, encoding="utf-8")
+    result = _default_jobs(
+        inputs, "--disable-sg", "--reuse", "old.html", "--output", "reused.html"
+    )
+    assert result.exit_code == 0, result.output
+    assert Path("reused.html").read_bytes() == Path("fresh.html").read_bytes()
+
+
+@pytest.mark.parametrize("jobs", ["-1", "many"])
+def test_invalid_jobs_is_a_usage_error(roots: tuple[Path, ...], jobs: str) -> None:
+    """Job counts must be nonnegative integers; nothing is published otherwise."""
+    result = _invoke(roots, "--jobs", jobs)
+    assert result.exit_code == 2
+    assert "--jobs" in result.stderr
     assert not Path("report.html").exists()

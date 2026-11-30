@@ -189,7 +189,6 @@ def check(
     output_format = _resolve_output_or_exit(ctx)
     configure_logging(verbosity)
     config, result = _load_and_analyze(ctx, path, config_path, include_all=include_all)
-    ensure_files_parsed(result, path)
 
     flags = result.flags
     if output_format == "json":
@@ -224,6 +223,7 @@ def _load_and_analyze(
             include_all=include_all,
             disable_sg=bool(ctx.meta.get(DISABLE_SG_KEY, False)),
         )
+        ensure_files_parsed(result, path)
     except (ConfigError, IgnoreDirectiveError, OSError, ValueError) as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=2) from exc
