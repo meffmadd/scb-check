@@ -47,7 +47,8 @@ def load_manifests(paths: tuple[Path, ...]) -> tuple[Manifest, ...]:
 
 def load_manifest(path: Path) -> Manifest:
     """Parse and validate one manifest, checking every snapshot directory."""
-    path = path.resolve()
+    # Like the report: the manifest's own directory, not a symlink target's.
+    path = path.absolute()
     with path.open("rb") as stream:
         data = tomllib.load(stream)
     if set(data) != {"steps", "series"}:

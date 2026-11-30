@@ -238,3 +238,21 @@ def test_parallel_build_matches_sequential_build(bench: Bench) -> None:
     sequential = score(bench.root / "sequential")
     assert score(bench.root / "parallel") == sequential
     assert sequential["series"][0]["flagged_loc"][0] > 0
+
+
+@pytest.mark.usefixtures("fakes")
+def test_a_symlinked_manifest_resolves_paths_against_its_own_directory(
+    bench: Bench,
+) -> None:
+    """A symlinked manifest resolves paths against its own directory."""
+    target_dir = bench.root / "elsewhere"
+    target_dir.mkdir()
+    target = bench.manifest(
+        "run", ["1"], {"alpha": {"1": bench.snapshot("s1", {"m.py": code(1)})}}
+    ).rename(target_dir / "run.toml")
+    link = bench.root / "run.toml"
+    link.symlink_to(target)
+
+    build(bench.store, (link,), bench.config, jobs=1)
+
+    assert score(bench.store)["series"][0]["flagged_loc"] == [1]

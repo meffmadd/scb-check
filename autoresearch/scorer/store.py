@@ -279,7 +279,9 @@ def build(
     _refuse_extra_rules()
     config_path = config_path.resolve()
     config = load_config(config_path, Path.cwd())
-    manifests = load_manifests(tuple(path.resolve() for path in manifest_paths))
+    manifests = load_manifests(
+        tuple(path.absolute() for path in manifest_paths)
+    )
     identity = current_identity(config)
     store = Store(store_dir)
     locked = locked or bool((store.read_meta() or {}).get("locked"))
