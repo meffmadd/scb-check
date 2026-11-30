@@ -112,3 +112,27 @@ uv run python -m autoresearch.scorer ablate --out autoresearch/out/ablation
   canary file. A scan without the canary hit raises an error. An invalid rule,
   or a rule with `severity: error`, makes ast-grep exit non-zero, so it raises
   too.
+- The same canary guards the build: the up-front check scans with the
+  bundled rules, and the native scans inside `analyze` carry the canary, so a
+  rejected rule set or a failed snapshot scan stops the build instead of
+  storing native rules as matching nothing.
+- A candidate file must contain at least one rule, and no rule may use
+  `files:` or `ignores:` globs: the copies are named by digest in one flat
+  directory, so globs would not match as they do on the original paths. A
+  candidate scan also refuses to run when a content copy is missing.
+- Only one build of a store runs at a time; a second one fails at once.
+
+## Known limits
+
+- **Global `sg`.** The store identity records the version of the
+  `ast-grep-cli` package, but scb-check's boundary tries a global `sg` binary
+  first. Upgrading a global `sg` does not make the store stale. Keep no
+  global `sg` on the scorer host (none is installed on the experiment host),
+  or delete the store after changing it.
+- **Snapshots on disk.** A stored snapshot is never analysed again, even if
+  its files change. Delete the store after editing a snapshot.
+- **Editable installs.** The scb-check version comes from package metadata,
+  so in an editable install it does not change when `src/` changes. Delete
+  the store after changing scb-check.
+- **Concurrent use.** Builds lock the store, but scoring does not. Do not
+  score while a build of the same store runs.

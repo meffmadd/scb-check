@@ -1,6 +1,7 @@
 """Building stores: agreement with scb-check, incremental builds, invalidation."""
 
 import fcntl
+from importlib import metadata
 from pathlib import Path
 
 import pytest
@@ -275,3 +276,24 @@ def test_a_second_concurrent_build_of_a_store_is_refused(bench: Bench) -> None:
         fcntl.flock(handle, fcntl.LOCK_UN)
 
     assert build(bench.store, (manifest,), bench.config, jobs=1).analysed == 0
+
+
+@pytest.mark.usefixtures("fakes")
+def test_a_missing_ast_grep_package_is_a_store_error(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A missing ast-grep package is a store error."""
+    manifest = bench.manifest(
+        "run", ["1"], {"alpha": {"1": bench.snapshot("s1", {"m.py": code(1)})}}
+    )
+    real_version = metadata.version
+
+    def version(name: str) -> str:
+        if name == "ast-grep-cli":
+            raise metadata.PackageNotFoundError(name)
+        return real_version(name)
+
+    monkeypatch.setattr("autoresearch.scorer.store.metadata.version", version)
+
+    with pytest.raises(StoreError, match="ast-grep-cli"):
+        build(bench.store, (manifest,), bench.config, jobs=1)

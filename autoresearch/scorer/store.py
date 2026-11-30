@@ -249,9 +249,18 @@ def current_identity(config: Config) -> Identity:
         store_format=STORE_FORMAT,
         config_sha256=config_sha256(config),
         native_rules_sha256=rules.hexdigest(),
-        scb_check_version=metadata.version("scb-check"),
-        ast_grep_version=metadata.version("ast-grep-cli"),
+        scb_check_version=_package_version("scb-check"),
+        ast_grep_version=_package_version("ast-grep-cli"),
     )
+
+
+def _package_version(name: str) -> str:
+    try:
+        return metadata.version(name)
+    except metadata.PackageNotFoundError as exc:
+        raise StoreError(
+            f"package {name!r} is not installed; run `uv sync`"
+        ) from exc
 
 
 def native_rule_ids() -> tuple[str, ...]:
