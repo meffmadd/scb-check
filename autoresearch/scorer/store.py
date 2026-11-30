@@ -1,0 +1,462 @@
+"""Build and load the scorer's stores from scb-check's own snapshot analysis.
+
+A store directory holds, for one scb-check configuration:
+
+- per snapshot: its analysed Python files with content ids, and total SLOC
+  over all supported languages;
+- per distinct Python content: its SLOC lines and, per native rule id, the
+  SLOC lines covered by that rule's raw hits, plus one copy of the content
+  named by its id for candidate scans;
+- per (candidate rule content, Python content): the candidate's SLOC lines
+  (see `candidates.py`).
+
+A content id is the SHA-256 of the file's bytes followed by its suffix, so
+ast-grep sees the same language for the copy as for the original.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+from collections import defaultdict
+from collections.abc import Callable
+from collections.abc import Iterable
+from collections.abc import Mapping
+from concurrent.futures import Future
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import as_completed
+from dataclasses import asdict
+from dataclasses import dataclass
+from functools import partial
+from importlib import metadata
+from multiprocessing import get_context
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from types import MappingProxyType
+
+from autoresearch.scorer.astgrep import require_ast_grep
+from autoresearch.scorer.manifests import Manifest
+from autoresearch.scorer.manifests import Series
+from autoresearch.scorer.manifests import load_manifests
+from scb_check.commands.validation import ensure_files_parsed
+from scb_check.config import Config
+from scb_check.config import config_sha256
+from scb_check.config import load_config
+from scb_check.logging import configure_logging
+from scb_check.pipeline import analyze
+from scb_check.resources import load_rule_ids
+from scb_check.resources import rule_texts
+from scb_check.resources import rules_file
+from scb_check.tree_walking.models import Language
+
+STORE_FORMAT = 1
+_EXTRA_RULES_ENV = "SCB_CHECK_EXTRA_SLOP_RULES"
+_META = "store.json"
+
+
+class StoreError(ValueError):
+    """Raised when a store is missing, stale, or cannot be built."""
+
+
+@dataclass(frozen=True, slots=True)
+class Identity:
+    """What a store's contents depend on; any change forces a rebuild."""
+
+    store_format: int
+    config_sha256: str
+    native_rules_sha256: str
+    scb_check_version: str
+    ast_grep_version: str
+
+
+@dataclass(frozen=True, slots=True)
+class SnapshotRecord:
+    """One analysed snapshot: total SLOC and its Python files' content ids."""
+
+    path: Path
+    total_loc: int
+    files: tuple[tuple[str, str], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ContentRecord:
+    """SLOC lines of one Python content and the lines each native rule covers."""
+
+    sloc: frozenset[int]
+    rules: Mapping[str, frozenset[int]]
+
+
+@dataclass(frozen=True, slots=True)
+class BuildResult:
+    """Outcome of a build: what was analysed and whether the store was reset."""
+
+    analysed: int
+    stored: int
+    reset: bool
+
+
+@dataclass(frozen=True, slots=True)
+class Corpus:
+    """A loaded, fresh store: the manifests' series and everything they reference."""
+
+    store: Store
+    identity: Identity
+    manifests: tuple[Manifest, ...]
+    native_rule_ids: tuple[str, ...]
+    snapshots: Mapping[Path, SnapshotRecord]
+    contents: Mapping[str, ContentRecord]
+
+    @property
+    def series(self) -> tuple[Series, ...]:
+        """Every series of every manifest, in declared order."""
+        return tuple(
+            series for manifest in self.manifests for series in manifest.series
+        )
+
+
+class Store:
+    """File layout of one store directory."""
+
+    def __init__(self, root: Path) -> None:
+        """Address the store at `root`; nothing is created yet."""
+        self.root = root.resolve()
+
+    @property
+    def contents_dir(self) -> Path:
+        """Directory of content copies named by content id."""
+        return self.root / "contents"
+
+    @property
+    def canary_dir(self) -> Path:
+        """Directory of the file that proves ast-grep ran."""
+        return self.root / "canary"
+
+    @property
+    def candidates_dir(self) -> Path:
+        """Directory of candidate results, one file per rule content digest."""
+        return self.root / "candidates"
+
+    def content_path(self, content_id: str) -> Path:
+        """Path of the stored copy of one content."""
+        return self.contents_dir / content_id
+
+    def snapshot_file(self, path: Path) -> Path:
+        """Record file of one snapshot directory."""
+        digest = hashlib.sha256(str(path).encode("utf-8")).hexdigest()
+        return self.root / "snapshots" / f"{digest}.json"
+
+    def native_file(self, content_id: str) -> Path:
+        """Native-rule record file of one content."""
+        return self.root / "natives" / f"{content_id}.json"
+
+    def read_meta(self) -> dict[str, object] | None:
+        """Return the store's metadata, or `None` when it has none yet."""
+        meta = self.root / _META
+        return json.loads(meta.read_text("utf-8")) if meta.is_file() else None
+
+    def write_meta(self, meta: Mapping[str, object]) -> None:
+        """Atomically replace the store's metadata."""
+        write_json(self.root / _META, meta)
+
+    def reset(self) -> None:
+        """Delete everything this store wrote, keeping the directory."""
+        for name in (
+            "snapshots",
+            "natives",
+            "contents",
+            "candidates",
+            "canary",
+        ):
+            shutil.rmtree(self.root / name, ignore_errors=True)
+        (self.root / _META).unlink(missing_ok=True)
+
+    def has_snapshot(self, path: Path) -> bool:
+        """Whether `path` has been analysed into this store."""
+        return self.snapshot_file(path).is_file()
+
+    def read_snapshot(self, path: Path) -> SnapshotRecord:
+        """Load one snapshot record; it must exist."""
+        data = json.loads(self.snapshot_file(path).read_text("utf-8"))
+        return SnapshotRecord(
+            path=Path(data["path"]),
+            total_loc=int(data["total_loc"]),
+            files=tuple((str(rel), str(cid)) for rel, cid in data["files"]),
+        )
+
+    def write_snapshot(self, record: SnapshotRecord) -> None:
+        """Store one snapshot record."""
+        write_json(
+            self.snapshot_file(record.path),
+            {
+                "path": str(record.path),
+                "total_loc": record.total_loc,
+                "files": [list(item) for item in record.files],
+            },
+        )
+
+    def read_content(self, content_id: str) -> ContentRecord:
+        """Load one content's SLOC and native-rule lines; it must exist."""
+        data = json.loads(self.native_file(content_id).read_text("utf-8"))
+        return ContentRecord(
+            sloc=frozenset(data["sloc"]),
+            rules=MappingProxyType(
+                {
+                    rule: frozenset(lines)
+                    for rule, lines in data["rules"].items()
+                }
+            ),
+        )
+
+
+def write_json(path: Path, data: object) -> None:
+    """Write JSON through a temporary sibling and an atomic replacement."""
+    write_bytes(path, json.dumps(data, sort_keys=True).encode("utf-8"))
+
+
+def write_bytes(path: Path, data: bytes) -> None:
+    """Write bytes through a temporary sibling and an atomic replacement."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(
+        dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False
+    ) as stream:
+        stream.write(data)
+        temporary = Path(stream.name)
+    try:
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def current_identity(config: Config) -> Identity:
+    """Identify the configuration, native rules and tool versions in use."""
+    rules = hashlib.sha256()
+    for name, text in rule_texts():
+        rules.update(
+            name.encode("utf-8") + b"\0" + text.encode("utf-8") + b"\0"
+        )
+    return Identity(
+        store_format=STORE_FORMAT,
+        config_sha256=config_sha256(config),
+        native_rules_sha256=rules.hexdigest(),
+        scb_check_version=metadata.version("scb-check"),
+        ast_grep_version=metadata.version("ast-grep-cli"),
+    )
+
+
+def native_rule_ids() -> tuple[str, ...]:
+    """Sorted ids of every bundled ast-grep rule."""
+    with rules_file() as path:
+        return tuple(sorted(load_rule_ids(path)))
+
+
+def build(
+    store_dir: Path,
+    manifest_paths: tuple[Path, ...],
+    config_path: Path,
+    *,
+    jobs: int = 0,
+) -> BuildResult:
+    """Analyse every snapshot of the manifests that the store does not hold yet.
+
+    The store is reset first when its identity differs from the current one.
+    Snapshots are analysed by scb-check with `include_all` (raw hits), up to
+    `jobs` at once (0: every CPU, 1: in-process), and stored as they finish.
+    Raises before analysis when ast-grep cannot run, so that a missing binary
+    never stores native rules as matching nothing.
+    """
+    _refuse_extra_rules()
+    config_path = config_path.resolve()
+    config = load_config(config_path, Path.cwd())
+    manifests = load_manifests(tuple(path.resolve() for path in manifest_paths))
+    identity = current_identity(config)
+    store = Store(store_dir)
+    reset = _prepare(store, identity)
+    require_ast_grep(store.canary_dir)
+    store.write_meta(
+        {
+            "identity": asdict(identity),
+            "config": str(config_path),
+            "manifests": [str(manifest.path) for manifest in manifests],
+        }
+    )
+    paths = _snapshot_paths(manifests)
+    pending = tuple(path for path in paths if not store.has_snapshot(path))
+    analyse = partial(_analyse_snapshot, config=config, store_root=store.root)
+    workers = min((os.cpu_count() or 1) if jobs == 0 else jobs, len(pending))
+    if workers > 1:
+        _analyse_in_parallel(store, pending, analyse, workers)
+    else:
+        for path in pending:
+            store.write_snapshot(analyse(path))
+    return BuildResult(analysed=len(pending), stored=len(paths), reset=reset)
+
+
+def _refuse_extra_rules() -> None:
+    if os.environ.get(_EXTRA_RULES_ENV, "").strip():
+        raise StoreError(
+            f"unset {_EXTRA_RULES_ENV}: native rules are the bundled rules only; "
+            "score extra rules as candidates"
+        )
+
+
+def _prepare(store: Store, identity: Identity) -> bool:
+    meta = store.read_meta()
+    if meta is None:
+        if store.root.exists() and any(store.root.iterdir()):
+            raise StoreError(f"not a scorer store and not empty: {store.root}")
+        store.root.mkdir(parents=True, exist_ok=True)
+        return False
+    if meta.get("identity") == asdict(identity):
+        return False
+    store.reset()
+    return True
+
+
+def _analyse_in_parallel(
+    store: Store,
+    pending: tuple[Path, ...],
+    analyse: Callable[[Path], SnapshotRecord],
+    workers: int,
+) -> None:
+    failures: dict[Path, Exception] = {}
+    with ProcessPoolExecutor(
+        max_workers=workers,
+        mp_context=get_context("spawn"),
+        initializer=configure_logging,
+        initargs=(0,),
+    ) as pool:
+        futures: dict[Future[SnapshotRecord], Path] = {
+            pool.submit(analyse, path): path for path in pending
+        }
+        for future in as_completed(futures):
+            try:
+                store.write_snapshot(future.result())
+            except Exception as exc:  # noqa: BLE001 - report the earliest after storing the rest
+                failures[futures[future]] = exc
+    if failures:
+        first = next(path for path in pending if path in failures)
+        raise StoreError(
+            f"{len(failures)} snapshot(s) failed; first: {first}: {failures[first]}"
+        ) from failures[first]
+
+
+def _analyse_snapshot(
+    path: Path, *, config: Config, store_root: Path
+) -> SnapshotRecord:
+    """Analyse one snapshot with scb-check and store its Python contents."""
+    store = Store(store_root)
+    result = analyze(path, config, include_all=True)
+    ensure_files_parsed(result, path)
+    lines_by_rule: defaultdict[Path, defaultdict[str, set[int]]] = defaultdict(
+        lambda: defaultdict(set)
+    )
+    for hit in result.flags.findings.ast_grep_hits:
+        lines_by_rule[hit.file][hit.rule_id].update(
+            range(hit.line, hit.end_line + 1)
+        )
+    files = []
+    for module in sorted(
+        result.project.modules, key=lambda item: str(item.file)
+    ):
+        if module.language is not Language.PYTHON:
+            continue
+        data = module.file.read_bytes()
+        content_id = hashlib.sha256(data).hexdigest() + module.file.suffix
+        _store_content(
+            store,
+            content_id,
+            data,
+            module.sloc_lines,
+            lines_by_rule[module.file],
+        )
+        files.append((_relative(module.file, path), content_id))
+    return SnapshotRecord(
+        path=path,
+        total_loc=sum(loc for _, loc in result.flags.lines.total_loc_by_file),
+        files=tuple(files),
+    )
+
+
+def _store_content(
+    store: Store,
+    content_id: str,
+    data: bytes,
+    sloc: frozenset[int],
+    rule_lines: Mapping[str, set[int]],
+) -> None:
+    if not store.content_path(content_id).is_file():
+        write_bytes(store.content_path(content_id), data)
+    if not store.native_file(content_id).is_file():
+        covered = {
+            rule: sorted(lines & sloc) for rule, lines in rule_lines.items()
+        }
+        write_json(
+            store.native_file(content_id),
+            {
+                "sloc": sorted(sloc),
+                "rules": {
+                    rule: lines for rule, lines in covered.items() if lines
+                },
+            },
+        )
+
+
+def _relative(file: Path, root: Path) -> str:
+    try:
+        return file.relative_to(root).as_posix()
+    except ValueError:
+        return file.as_posix()
+
+
+def load_corpus(store_dir: Path) -> Corpus:
+    """Load a built store, refusing one that is stale or incomplete."""
+    store = Store(store_dir)
+    meta = store.read_meta()
+    if meta is None:
+        raise StoreError(f"no scorer store at {store.root}; run build first")
+    _refuse_extra_rules()
+    config_path = Path(str(meta["config"]))
+    identity = current_identity(load_config(config_path, Path.cwd()))
+    if meta.get("identity") != asdict(identity):
+        raise StoreError(
+            f"store at {store.root} is stale (configuration, native rules or "
+            "tool versions changed); run build again"
+        )
+    manifest_paths = meta["manifests"]
+    if not isinstance(manifest_paths, list):
+        raise StoreError(f"malformed store metadata at {store.root}")
+    manifests = load_manifests(
+        tuple(Path(str(path)) for path in manifest_paths)
+    )
+    snapshots = {}
+    for path in _snapshot_paths(manifests):
+        if not store.has_snapshot(path):
+            raise StoreError(f"snapshot not in store: {path}; run build again")
+        snapshots[path] = store.read_snapshot(path)
+    content_ids = sorted(
+        {cid for record in snapshots.values() for _, cid in record.files}
+    )
+    return Corpus(
+        store=store,
+        identity=identity,
+        manifests=manifests,
+        native_rule_ids=native_rule_ids(),
+        snapshots=MappingProxyType(snapshots),
+        contents=MappingProxyType(
+            {cid: store.read_content(cid) for cid in content_ids}
+        ),
+    )
+
+
+def _snapshot_paths(manifests: Iterable[Manifest]) -> tuple[Path, ...]:
+    return tuple(
+        dict.fromkeys(
+            path
+            for manifest in manifests
+            for series in manifest.series
+            for path in series.paths
+            if path is not None
+        )
+    )

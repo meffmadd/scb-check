@@ -49,7 +49,7 @@ dev = [
 packages = ["src/scb_check"]
 
 [tool.pytest.ini_options]
-pythonpath = ["src"]
+pythonpath = ["src", "."]
 addopts = "-q"
 markers = [
     "integration: integration tests that require external tools",
