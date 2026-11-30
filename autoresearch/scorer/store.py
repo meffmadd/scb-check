@@ -60,6 +60,10 @@ class StoreError(ValueError):
     """Raised when a store is missing, stale, or cannot be built."""
 
 
+class StoreLockedError(StoreError):
+    """Raised when a locked store is opened without unlocking it."""
+
+
 @dataclass(frozen=True, slots=True)
 class Identity:
     """What a store's contents depend on; any change forces a rebuild."""
@@ -257,6 +261,7 @@ def build(
     config_path: Path,
     *,
     jobs: int = 0,
+    locked: bool = False,
 ) -> BuildResult:
     """Analyse every snapshot of the manifests that the store does not hold yet.
 
@@ -265,6 +270,9 @@ def build(
     `jobs` at once (0: every CPU, 1: in-process), and stored as they finish.
     Raises before analysis when ast-grep cannot run, so that a missing binary
     never stores native rules as matching nothing.
+
+    A `locked` store is refused by `load_corpus` unless it is unlocked
+    explicitly. The lock is sticky: rebuilding never removes it.
     """
     _refuse_extra_rules()
     config_path = config_path.resolve()
@@ -272,6 +280,7 @@ def build(
     manifests = load_manifests(tuple(path.resolve() for path in manifest_paths))
     identity = current_identity(config)
     store = Store(store_dir)
+    locked = locked or bool((store.read_meta() or {}).get("locked"))
     reset = _prepare(store, identity)
     require_ast_grep(store.canary_dir)
     store.write_meta(
@@ -279,6 +288,7 @@ def build(
             "identity": asdict(identity),
             "config": str(config_path),
             "manifests": [str(manifest.path) for manifest in manifests],
+            "locked": locked,
         }
     )
     paths = _snapshot_paths(manifests)
@@ -410,12 +420,21 @@ def _relative(file: Path, root: Path) -> str:
         return file.as_posix()
 
 
-def load_corpus(store_dir: Path) -> Corpus:
-    """Load a built store, refusing one that is stale or incomplete."""
+def load_corpus(store_dir: Path, *, unlock: bool = False) -> Corpus:
+    """Load a built store, refusing one that is stale or incomplete.
+
+    A locked store is refused unless `unlock` is set; only the final
+    evaluation passes it.
+    """
     store = Store(store_dir)
     meta = store.read_meta()
     if meta is None:
         raise StoreError(f"no scorer store at {store.root}; run build first")
+    if meta.get("locked") and not unlock:
+        raise StoreLockedError(
+            f"store at {store.root} is locked: it is read only by the final "
+            "evaluation"
+        )
     _refuse_extra_rules()
     config_path = Path(str(meta["config"]))
     identity = current_identity(load_config(config_path, Path.cwd()))
