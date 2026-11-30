@@ -143,7 +143,9 @@ def ablate(
         rows.append(
             AblationRow(
                 rule_id=rule,
-                flagged_loc=sum(result.flagged_loc for result in solo.series),
+                flagged_loc=sum(
+                    value.flagged_loc for value in solo.snapshots.values()
+                ),
                 series_fired=sum(result.fires for result in solo.series),
                 solo_tau_all=solo.summary.flat_adjusted_mean,
                 solo_tau_fires=summarize(

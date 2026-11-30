@@ -77,7 +77,7 @@ uv run python -m autoresearch.scorer ablate --out autoresearch/out/ablation
   series of one problem in different manifests stay together. The output also
   gives the share of resamples in which the difference is positive.
 - `ablate` writes `ablation.csv` and `ablation.md`. Each native rule gets one
-  row: lines flagged (summed over snapshots), series with a match, solo τ over
+  row: lines flagged (summed over distinct snapshots), series with a match, solo τ over
   all series, solo τ over the series where it fires, and the leave-one-out Δ
   (full native set minus the set without the rule) with its interval. Rows are
   sorted by Δ.

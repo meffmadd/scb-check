@@ -183,3 +183,30 @@ def test_compare_resamples_the_series_of_one_problem_together(
     bootstrap = result["bootstrap"]
     assert (bootstrap["low"], bootstrap["high"]) == (0.0, 0.0)
     assert bootstrap["share_positive"] == 0.0
+
+
+@pytest.mark.usefixtures("fakes")
+def test_ablation_counts_a_snapshot_shared_by_two_series_once(
+    bench: Bench,
+) -> None:
+    """Ablation counts a snapshot shared by two series once."""
+    shared = bench.snapshot("shared", {"m.py": code(2)})
+    manifest = bench.manifest(
+        "run",
+        ["1", "2"],
+        {
+            "alpha": {"1": shared, "2": bench.snapshot("a2", {"m.py": code(3)})},
+            "beta": {"1": shared},
+        },
+    )
+    build(bench.store, (manifest,), bench.config, jobs=1)
+
+    result = ablate(
+        bench.store,
+        bench.root / "ablation",
+        settings=BootstrapSettings(resamples=50),
+    )
+
+    with Path(str(result["csv"])).open(encoding="utf-8") as stream:
+        rows = {row["rule_id"]: row for row in csv.DictReader(stream)}
+    assert rows[RULE_A]["flagged_loc"] == "5"
