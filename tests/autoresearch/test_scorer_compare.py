@@ -8,6 +8,7 @@ from scorer_support import RULE_A
 from scorer_support import RULE_B
 from scorer_support import Bench
 from scorer_support import Fakes
+from scorer_support import code
 from scorer_support import trend_bench
 
 from autoresearch.scorer.bootstrap import paired_bootstrap
@@ -140,3 +141,45 @@ def test_ablation_table_attributes_trends_to_rules(
     )
     assert float(rule_a["loo_low"]) == paired["bootstrap"]["low"]
     assert float(rule_a["loo_high"]) == paired["bootstrap"]["high"]
+
+
+@pytest.mark.usefixtures("fakes")
+def test_compare_resamples_the_series_of_one_problem_together(
+    bench: Bench,
+) -> None:
+    """Compare resamples the series of one problem together."""
+    # In `first`, RULE_A rises and RULE_B falls; in `second` it is the other
+    # way round, so A - B is +2 and -2 within problem alpha and cancels
+    # in every resample that keeps the two series together.
+    def series(name: str, *, rising_a: bool) -> dict[str, str]:
+        return {
+            str(step): bench.snapshot(
+                f"{name}-{step}",
+                {
+                    "m.py": code(step, 4 - step)
+                    if rising_a
+                    else code(4 - step, step)
+                },
+            )
+            for step in (1, 2, 3)
+        }
+
+    first = bench.manifest(
+        "first", ["1", "2", "3"], {"alpha": series("f", rising_a=True)}
+    )
+    second = bench.manifest(
+        "second", ["1", "2", "3"], {"alpha": series("s", rising_a=False)}
+    )
+    build(bench.store, (first, second), bench.config, jobs=1)
+
+    result = compare(
+        bench.store,
+        RULE_A,
+        RULE_B,
+        settings=BootstrapSettings(resamples=200, seed=3, confidence=0.95),
+    )
+
+    assert result["difference"] == 0.0
+    bootstrap = result["bootstrap"]
+    assert (bootstrap["low"], bootstrap["high"]) == (0.0, 0.0)
+    assert bootstrap["share_positive"] == 0.0
