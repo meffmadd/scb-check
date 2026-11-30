@@ -1,0 +1,294 @@
+"""Round evaluation: gates, their order, merging, resubmission and the ledger."""
+
+import json
+import re
+import shutil
+from pathlib import Path
+
+import pytest
+from experiment_support import Run
+from experiment_support import candidate
+from scorer_support import RULE_A
+
+from autoresearch.scorer.ledger import ACCEPTED
+from autoresearch.scorer.state import ExperimentState
+
+
+@pytest.mark.parametrize(
+    ("rule_id", "options", "expected"),
+    [
+        ("auto-good", {}, ACCEPTED),
+        ("auto-good", {"positives": 1}, "format"),
+        ("auto-copycat", {}, "novelty"),
+        ("auto-common", {}, "clean-ratio"),
+        ("auto-rare", {}, "support"),
+        ("auto-falling", {}, "trend"),
+    ],
+)
+def test_a_candidate_built_to_fail_one_gate_gets_that_gates_name(
+    run: Run, rule_id: str, options: dict[str, int], expected: str
+) -> None:
+    """A candidate built to fail one gate gets that gate's name."""
+    run.add("cand", rule_id, **options)
+
+    assert run.round()["verdicts"] == {"cand": expected}
+
+
+def test_a_candidate_failing_two_gates_gets_the_earlier_one(run: Run) -> None:
+    """A candidate failing two gates gets the earlier one."""
+    run.add("both", "auto-both")
+
+    result = run.round()
+
+    assert result["verdicts"] == {"both": "novelty"}
+    gates = run.records("evaluation")[0]["gates"]
+    assert (gates["novelty"]["pass"], gates["trend"]["pass"]) == (False, False)
+
+
+def test_rates_are_means_over_problems_and_projects(run: Run) -> None:
+    """Rates are means over problems and projects."""
+    run.add("common", "auto-common")
+
+    run.round()
+
+    clean = run.records("evaluation")[0]["gates"]["clean-ratio"]
+    # Per project: big 0/400 and small 5/10, so the mean is 0.25. Pooled
+    # lines (5/410) would let the rule pass at 2 * 0.0122 < 0.0333.
+    assert clean["clean_rates"] == {"big": 0.0, "small": 0.5}
+    assert clean["clean_rate"] == pytest.approx(0.25)
+    assert clean["validation_rate"] == pytest.approx(6 / 180)
+    assert clean["pass"] is False
+
+
+def test_zero_clean_hits_pass_the_clean_ratio(run: Run) -> None:
+    """Zero clean hits pass the clean ratio."""
+    run.add("good", "auto-good")
+
+    run.round()
+
+    clean = run.records("evaluation")[0]["gates"]["clean-ratio"]
+    assert (clean["clean_rate"], clean["ratio"], clean["pass"]) == (
+        0.0,
+        None,
+        True,
+    )
+
+
+def test_the_stronger_of_two_overlapping_candidates_is_accepted(
+    run: Run,
+) -> None:
+    """The stronger of two overlapping candidates is accepted."""
+    run.add("strong", "auto-strong")
+    run.add("weak", "auto-weak")
+
+    result = run.round()
+
+    assert result["verdicts"] == {"strong": ACCEPTED, "weak": "novelty"}
+    assert result["accepted"] == ["auto-strong"]
+
+
+def test_the_weaker_candidate_alone_is_accepted(run: Run) -> None:
+    """The weaker candidate alone is accepted."""
+    run.add("weak", "auto-weak")
+
+    assert run.round()["verdicts"] == {"weak": ACCEPTED}
+
+
+def test_novelty_counts_rules_accepted_in_earlier_rounds(run: Run) -> None:
+    """Novelty counts rules accepted in earlier rounds."""
+    run.add("strong", "auto-strong")
+    run.round()
+    shutil.rmtree(run.candidates)
+    run.add("weak", "auto-weak")
+
+    assert run.round()["verdicts"] == {"weak": "novelty"}
+
+
+def test_candidates_flagging_identical_lines_share_one_evaluation(
+    run: Run,
+) -> None:
+    """Candidates flagging identical lines share one evaluation."""
+    run.add("twin-a", "auto-twin-a")
+    run.add("twin-b", "auto-twin-b")
+
+    result = run.round()
+
+    assert result["verdicts"] == {"twin-a": ACCEPTED, "twin-b": ACCEPTED}
+    evaluations = run.records("evaluation")
+    assert len(evaluations) == 1
+    assert evaluations[0]["candidates"] == ["twin-a", "twin-b"]
+    assert len(evaluations[0]["digests"]) == 2
+    assert len(result["accepted"]) == 1
+    assert result["evaluated_total"] == 2
+
+
+def test_identical_rule_contents_are_evaluated_once(run: Run) -> None:
+    """Identical rule contents are evaluated once."""
+    run.add("first", "auto-good")
+    run.add("second", "auto-good")
+
+    result = run.round()
+
+    assert result["verdicts"] == {"first": ACCEPTED, "second": ACCEPTED}
+    assert len(run.records("evaluation")) == 1
+    assert result["evaluated_total"] == 1
+
+
+@pytest.mark.parametrize(
+    ("rule_id", "expected"),
+    [("auto-falling", "trend"), ("auto-good", ACCEPTED)],
+)
+def test_a_resubmitted_rule_gets_its_recorded_verdict_without_evaluation(
+    run: Run, rule_id: str, expected: str
+) -> None:
+    """A resubmitted rule gets its recorded verdict without evaluation."""
+    run.add("original", rule_id)
+    run.round()
+    shutil.rmtree(run.candidates)
+    run.add("again", rule_id)
+
+    result = run.round()
+
+    assert result["verdicts"] == {"again": expected}
+    assert result["answered_from_ledger"] == ["again"]
+    assert result["evaluated_this_round"] == 0
+    assert result["evaluated_total"] == 1
+    assert len(run.records("evaluation")) == 1
+    assert len(run.records("round")) == 2
+
+
+def test_rejection_is_final_even_when_the_rule_would_now_pass(
+    run: Run,
+) -> None:
+    """Rejection is final even when the rule would now pass."""
+    run.add("weak", "auto-weak")
+    run.add("strong", "auto-strong")
+    run.round()
+    # Novelty rejected `weak`; resubmitting it alone, where it would pass,
+    # still returns the recorded verdict.
+    shutil.rmtree(run.candidates)
+    run.add("weak", "auto-weak")
+
+    assert run.round()["verdicts"] == {"weak": "novelty"}
+
+
+def test_a_format_failure_is_recorded_but_not_evaluated(run: Run) -> None:
+    """A format failure is recorded but not evaluated."""
+    run.add("broken", "auto-good", negatives=0)
+
+    result = run.round()
+
+    assert result["verdicts"] == {"broken": "format"}
+    assert result["evaluated_total"] == 0
+    assert run.records("evaluation") == []
+    (record,) = run.records("format")
+    assert record["candidates"] == ["broken"]
+    assert any("negative" in problem for problem in record["problems"])
+
+
+def test_the_same_inputs_give_the_same_verdicts_and_ledger_values(
+    run: Run, tmp_path: Path
+) -> None:
+    """The same inputs give the same verdicts and ledger values."""
+    names = [
+        ("good", "auto-good"),
+        ("weak", "auto-weak"),
+        ("strong", "auto-strong"),
+        ("falling", "auto-falling"),
+        ("twin-a", "auto-twin-a"),
+        ("twin-b", "auto-twin-b"),
+        ("rare", "auto-rare"),
+    ]
+    for name, rule_id in names:
+        run.add(name, rule_id)
+    other = Run(
+        run.experiment,
+        ExperimentState(tmp_path / "other-state"),
+        tmp_path / "other-candidates",
+    )
+    for name, rule_id in reversed(names):
+        candidate(other.candidates, name, rule_id)
+
+    first, second = run.round(), other.round()
+
+    assert first["verdicts"] == second["verdicts"]
+
+    def without_time(state: ExperimentState) -> list[dict[str, object]]:
+        return [
+            {key: value for key, value in record.items() if key != "time"}
+            for record in state.ledger.records()
+        ]
+
+    assert without_time(run.state) == without_time(other.state)
+
+
+def test_verdict_files_hold_names_and_verdicts_only(run: Run) -> None:
+    """Verdict files hold names and verdicts only."""
+    for name, rule_id in (
+        ("good", "auto-good"),
+        ("falling", "auto-falling"),
+        ("copycat", "auto-copycat"),
+    ):
+        run.add(name, rule_id)
+    run.add("broken", "auto-rare", positives=0)
+
+    result = run.round()
+
+    text = Path(result["verdict_file"]).read_text("utf-8")
+    assert re.search(r"\d", text) is None
+    assert json.loads(text) == [
+        {"candidate": "broken", "verdict": "format"},
+        {"candidate": "copycat", "verdict": "novelty"},
+        {"candidate": "falling", "verdict": "trend"},
+        {"candidate": "good", "verdict": ACCEPTED},
+    ]
+
+
+def test_every_evaluation_records_all_gate_values_settings_and_seed(
+    run: Run,
+) -> None:
+    """Every evaluation records all gate values, settings and seed."""
+    run.add("falling", "auto-falling")
+
+    run.round()
+
+    (record,) = run.records("evaluation")
+    assert set(record["gates"]) == {
+        "novelty",
+        "clean-ratio",
+        "support",
+        "trend",
+    }
+    assert record["gates"]["support"]["series_fired"] == 5
+    assert record["gates"]["trend"]["mean_tau"] == pytest.approx(-1.0)
+    assert record["gates"]["trend"]["share_positive"] == 0.0
+    assert record["config_sha256"] == run.experiment.settings.sha256
+    assert record["seed"] == run.experiment.settings.seed
+    assert record["verdict"] == "trend"
+
+
+def test_accepted_rules_are_kept_with_their_fixtures(run: Run) -> None:
+    """Accepted rules are kept with their fixtures."""
+    run.add("good", "auto-good")
+
+    run.round()
+
+    (rule,) = run.state.accepted_rules()
+    assert rule.rule_id == "auto-good"
+    assert len(list((rule.folder / "positive").glob("*.py"))) == 2
+    assert len(list((rule.folder / "negative").glob("*.py"))) == 2
+
+
+def test_a_rule_id_shared_by_two_new_rules_fails_format(run: Run) -> None:
+    """A rule id shared by two new rules fails format."""
+    run.add("one", "auto-good")
+    run.add("two", "auto-good", extra="note: a different rule text\n")
+
+    assert run.round()["verdicts"] == {"one": "format", "two": "format"}
+
+
+def test_a_native_rule_id_cannot_be_reused(run: Run) -> None:
+    """A native rule id cannot be reused."""
+    run.add("native", RULE_A)
+
+    assert run.round()["verdicts"] == {"native": "format"}

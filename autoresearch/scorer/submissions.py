@@ -1,0 +1,158 @@
+"""The candidate format, and the `format` gate that checks it before any scoring.
+
+A candidate is a folder:
+
+    <name>/
+      rule.yaml        one ast-grep rule for Python, id starting `auto-`,
+                       with a message; at most `max_rule_lines` lines
+      positive/*.py    at least `min_positive` files, each matched
+      negative/*.py    at least `min_negative` files, none matched
+
+Fixtures are scanned with the scorer's own ast-grep call. A candidate's
+identity is its rule content: the SHA-256 of `rule.yaml`'s bytes.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from collections.abc import Collection
+from dataclasses import dataclass
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from autoresearch.scorer.astgrep import AstGrepUnavailableError
+from autoresearch.scorer.astgrep import scan
+from autoresearch.scorer.candidates import rule_documents
+
+RULE_FILE = "rule.yaml"
+POSITIVE = "positive"
+NEGATIVE = "negative"
+AUTO_PREFIX = "auto-"
+_SEVERITIES = frozenset({"hint", "info", "warning"})
+_LANGUAGES = frozenset({"python", "py"})
+
+
+@dataclass(frozen=True, slots=True)
+class Submission:
+    """One candidate folder as submitted."""
+
+    name: str
+    folder: Path
+    text: str | None
+    digest: str | None
+    rule_id: str | None
+
+    @property
+    def rule_file(self) -> Path:
+        """The candidate's rule file."""
+        return self.folder / RULE_FILE
+
+
+def read_submission(folder: Path) -> Submission:
+    """Read a candidate folder; a missing or unreadable rule leaves text `None`."""
+    path = folder / RULE_FILE
+    try:
+        data = path.read_bytes()
+        text = data.decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return Submission(folder.name, folder.resolve(), None, None, None)
+    rule_id = None
+    try:
+        documents = rule_documents(text)
+    except ValueError:
+        documents = ()
+    if len(documents) == 1 and isinstance(documents[0].get("id"), str):
+        rule_id = documents[0]["id"]
+    return Submission(
+        folder.name,
+        folder.resolve(),
+        text,
+        hashlib.sha256(data).hexdigest(),
+        rule_id,
+    )
+
+
+def format_problems(  # noqa: C901, PLR0912 - one flat list of checks
+    submission: Submission,
+    *,
+    max_rule_lines: int,
+    min_positive: int,
+    min_negative: int,
+    taken_ids: Collection[str] = (),
+) -> tuple[str, ...]:
+    """Everything wrong with a candidate's format; empty when it passes.
+
+    `taken_ids` are rule ids the candidate may not use: native rules,
+    accepted auto rules, and ids that other new contents of the round share.
+    """
+    if submission.text is None:
+        return (f"missing or unreadable {RULE_FILE}",)
+    problems = []
+    if len(submission.text.splitlines()) > max_rule_lines:
+        problems.append(f"{RULE_FILE} is longer than {max_rule_lines} lines")
+    try:
+        documents = rule_documents(submission.text)
+    except ValueError as exc:
+        return (*problems, f"{RULE_FILE}: {exc}")
+    if len(documents) != 1:
+        return (*problems, f"{RULE_FILE} must hold exactly one rule")
+    rule = documents[0]
+    rule_id = rule.get("id")
+    if not isinstance(rule_id, str) or not rule_id.startswith(AUTO_PREFIX):
+        problems.append(f"rule id must start with {AUTO_PREFIX!r}")
+    elif rule_id == AUTO_PREFIX:
+        problems.append("rule id needs a name after the prefix")
+    elif rule_id in taken_ids:
+        problems.append(f"rule id {rule_id!r} is already used")
+    if str(rule.get("language", "")).lower() not in _LANGUAGES:
+        problems.append("language must be python")
+    message = rule.get("message")
+    if not isinstance(message, str) or not message.strip():
+        problems.append(
+            "message must say why the pattern hurts and what to write"
+        )
+    if "rule" not in rule:
+        problems.append("missing 'rule'")
+    if "severity" in rule and rule["severity"] not in _SEVERITIES:
+        problems.append(f"severity must be one of {sorted(_SEVERITIES)!r}")
+    positives = _fixtures(submission.folder / POSITIVE)
+    negatives = _fixtures(submission.folder / NEGATIVE)
+    if len(positives) < min_positive:
+        problems.append(f"needs at least {min_positive} positive .py files")
+    if len(negatives) < min_negative:
+        problems.append(f"needs at least {min_negative} negative .py files")
+    if problems:
+        return tuple(problems)
+    return _fixture_problems(submission.text, positives, negatives)
+
+
+def _fixtures(directory: Path) -> tuple[Path, ...]:
+    if not directory.is_dir():
+        return ()
+    return tuple(
+        sorted(
+            path.resolve() for path in directory.glob("*.py") if path.is_file()
+        )
+    )
+
+
+def _fixture_problems(
+    text: str, positives: tuple[Path, ...], negatives: tuple[Path, ...]
+) -> tuple[str, ...]:
+    with TemporaryDirectory(prefix="autoresearch-fixtures-") as work:
+        try:
+            hits = scan(text, (*positives, *negatives), Path(work))
+        except AstGrepUnavailableError:
+            return ("ast-grep rejected the rule",)
+    matched = {hit.file.resolve() for hit in hits}
+    problems = [
+        f"positive fixture {path.name} has no match"
+        for path in positives
+        if path not in matched
+    ]
+    problems.extend(
+        f"negative fixture {path.name} has a match"
+        for path in negatives
+        if path in matched
+    )
+    return tuple(problems)

@@ -1,0 +1,267 @@
+"""One evaluation round over a folder of candidate folders.
+
+1. A candidate whose rule content the ledger already holds gets its recorded
+   verdict; nothing is evaluated again (rejection is final).
+2. Every other candidate passes the `format` gate or is rejected before any
+   scoring. Candidates with the same rule content share one check.
+3. Well-formed rule contents that flag exactly the same validation lines are
+   merged; the shortest rule text (then the lowest digest) represents them.
+4. Merged groups are ordered by their own mean τ over the validation series
+   where they fire, highest first (ties by digest), and run through the
+   scored gates in that order, so `novelty` sees rules accepted earlier in
+   the same round.
+5. Accepted rules are copied into the state; the ledger gets one record per
+   format rejection, one per evaluation and one for the round; the round's
+   verdict file names each candidate with `accepted` or a gate name.
+
+The verdicts depend only on the candidates' contents, the stores, the
+accepted set and the settings, not on the order of folders on disk.
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass
+from datetime import UTC
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from autoresearch.scorer.astgrep import require_ast_grep
+from autoresearch.scorer.gates import FORMAT
+from autoresearch.scorer.gates import OwnTrend
+from autoresearch.scorer.gates import measure
+from autoresearch.scorer.gates import own_trend
+from autoresearch.scorer.gates import verdict
+from autoresearch.scorer.ledger import ACCEPTED
+from autoresearch.scorer.rates import native_lines
+from autoresearch.scorer.rates import rule_lines
+from autoresearch.scorer.rates import union_lines
+from autoresearch.scorer.roles import DataLayout
+from autoresearch.scorer.roles import open_role
+from autoresearch.scorer.settings import Settings
+from autoresearch.scorer.state import ExperimentState
+from autoresearch.scorer.store import Corpus
+from autoresearch.scorer.store import write_json
+from autoresearch.scorer.submissions import Submission
+from autoresearch.scorer.submissions import format_problems
+from autoresearch.scorer.submissions import read_submission
+
+
+@dataclass(frozen=True, slots=True)
+class _Group:
+    """Rule contents that flag the same validation lines, evaluated once."""
+
+    members: tuple[Submission, ...]
+    representative: Submission
+    lines: dict[str, frozenset[int]]
+    trend: OwnTrend
+
+    @property
+    def digests(self) -> list[str]:
+        return sorted({str(member.digest) for member in self.members})
+
+    @property
+    def names(self) -> list[str]:
+        return sorted(member.name for member in self.members)
+
+    @property
+    def order_key(self) -> tuple[bool, float, str]:
+        tau = self.trend.mean_tau
+        return (tau is None, -(tau or 0.0), str(self.representative.digest))
+
+
+def run_round(
+    candidates_dir: Path,
+    layout: DataLayout,
+    state: ExperimentState,
+    settings: Settings,
+) -> dict[str, Any]:
+    """Evaluate every candidate folder in `candidates_dir`; see the module doc."""
+    ledger = state.ledger
+    ledger.refuse_after_final("round")
+    validation = open_role(layout, "validation")
+    gate = open_role(layout, "gate")
+    require_ast_grep(validation.store.canary_dir)
+    accepted = state.accepted_rules()
+    round_number = ledger.next_round()
+    time = datetime.now(UTC).isoformat(timespec="seconds")
+    common = {
+        "round": round_number,
+        "time": time,
+        "config_sha256": settings.sha256,
+        "seed": settings.seed,
+    }
+
+    submissions = sorted(
+        (
+            read_submission(folder)
+            for folder in candidates_dir.iterdir()
+            if folder.is_dir() and not folder.name.startswith(".")
+        ),
+        key=lambda item: item.name,
+    )
+    recorded = ledger.verdicts()
+    verdicts: dict[str, str] = {}
+    answered = []
+    fresh: defaultdict[str | None, list[Submission]] = defaultdict(list)
+    for submission in submissions:
+        if submission.digest in recorded:
+            verdicts[submission.name] = recorded[submission.digest]
+            answered.append(submission.name)
+        else:
+            fresh[submission.digest].append(submission)
+
+    records: list[dict[str, Any]] = []
+    well_formed: list[list[Submission]] = []
+    taken = _taken_ids(fresh, validation.native_rule_ids, accepted)
+    for digest, members in sorted(fresh.items(), key=lambda item: str(item[0])):
+        problems = format_problems(
+            members[0],
+            max_rule_lines=settings.max_rule_lines,
+            min_positive=settings.min_positive,
+            min_negative=settings.min_negative,
+            taken_ids=taken,
+        )
+        if problems:
+            for member in members:
+                verdicts[member.name] = FORMAT
+            records.append(
+                {
+                    **common,
+                    "kind": "format",
+                    "digest": digest,
+                    "candidates": sorted(m.name for m in members),
+                    "problems": list(problems),
+                    "verdict": FORMAT,
+                }
+            )
+        else:
+            well_formed.append(members)
+
+    groups = _merge(well_formed, validation, settings)
+    covered = union_lines(
+        (
+            native_lines(validation),
+            *(rule_lines(validation, rule.rule_file) for rule in accepted),
+        )
+    )
+    newly_accepted = []
+    for order, group in enumerate(sorted(groups, key=lambda g: g.order_key)):
+        measures = measure(
+            validation=validation,
+            gate=gate,
+            rule_file=group.representative.rule_file,
+            lines=group.lines,
+            covered=covered,
+            trend=group.trend,
+            settings=settings,
+        )
+        outcome = verdict(measures)
+        if outcome == ACCEPTED:
+            covered = union_lines((covered, group.lines))
+            newly_accepted.append(group.representative)
+        for member in group.members:
+            verdicts[member.name] = outcome
+        records.append(
+            {
+                **common,
+                "kind": "evaluation",
+                "digest": group.representative.digest,
+                "digests": group.digests,
+                "candidates": group.names,
+                "rule_id": group.representative.rule_id,
+                "order": order,
+                "gates": measures,
+                "verdict": outcome,
+            }
+        )
+
+    for submission in newly_accepted:
+        state.add_accepted(submission)
+    evaluated = {
+        d for r in records if r["kind"] == "evaluation" for d in r["digests"]
+    }
+    total = ledger.evaluated_total() + len(evaluated)
+    ordered = {name: verdicts[name] for name in sorted(verdicts)}
+    records.append(
+        {
+            **common,
+            "kind": "round",
+            "verdicts": ordered,
+            "answered_from_ledger": answered,
+            "evaluated_total": total,
+            "accepted_total": len(accepted) + len(newly_accepted),
+        }
+    )
+    ledger.append(records)
+    verdict_file = state.verdicts_dir / f"round-{round_number:04d}.json"
+    write_json(
+        verdict_file,
+        [
+            {"candidate": name, "verdict": value}
+            for name, value in ordered.items()
+        ],
+    )
+    return {
+        "round": round_number,
+        "verdicts": ordered,
+        "verdict_file": str(verdict_file),
+        "answered_from_ledger": answered,
+        "evaluated_this_round": len(evaluated),
+        "evaluated_total": total,
+        "accepted": sorted(rule.rule_id for rule in state.accepted_rules()),
+    }
+
+
+def _taken_ids(
+    fresh: dict[str | None, list[Submission]],
+    native_ids: tuple[str, ...],
+    accepted: tuple[Any, ...],
+) -> frozenset[str]:
+    """Ids a new content may not use: natives, accepted, and shared new ids."""
+    contents_by_id: defaultdict[str, set[str | None]] = defaultdict(set)
+    for digest, members in fresh.items():
+        if members[0].rule_id is not None:
+            contents_by_id[members[0].rule_id].add(digest)
+    shared = {
+        rule_id for rule_id, ids in contents_by_id.items() if len(ids) > 1
+    }
+    return frozenset(
+        {*native_ids, *(rule.rule_id for rule in accepted), *shared}
+    )
+
+
+def _merge(
+    well_formed: list[list[Submission]],
+    validation: Corpus,
+    settings: Settings,
+) -> list[_Group]:
+    """Group rule contents by identical validation lines."""
+    by_lines: defaultdict[frozenset[tuple[str, int]], list[Submission]] = (
+        defaultdict(list)
+    )
+    lines_of: dict[frozenset[tuple[str, int]], dict[str, frozenset[int]]] = {}
+    for members in well_formed:
+        lines = rule_lines(validation, members[0].rule_file)
+        key = frozenset(
+            (cid, line) for cid, found in lines.items() for line in found
+        )
+        by_lines[key].extend(members)
+        lines_of[key] = lines
+    groups = []
+    for key, members in by_lines.items():
+        representative = min(
+            members, key=lambda m: (len(m.text or ""), str(m.digest))
+        )
+        groups.append(
+            _Group(
+                members=tuple(sorted(members, key=lambda m: m.name)),
+                representative=representative,
+                lines=lines_of[key],
+                trend=own_trend(
+                    validation, (representative.rule_file,), settings
+                ),
+            )
+        )
+    return groups
