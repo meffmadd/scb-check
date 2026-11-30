@@ -18,6 +18,7 @@ from types import MappingProxyType
 from autoresearch.scorer.astgrep import CANARY_ID
 from autoresearch.scorer.astgrep import scan
 from autoresearch.scorer.store import Corpus
+from autoresearch.scorer.store import StoreError
 from autoresearch.scorer.store import write_json
 
 
@@ -61,11 +62,15 @@ def _scan(
     corpus: Corpus, text: str, content_ids: list[str]
 ) -> dict[str, frozenset[int]]:
     store = corpus.store
-    hits = scan(
-        text,
-        tuple(store.content_path(cid) for cid in content_ids),
-        store.canary_dir,
-    )
+    paths = tuple(store.content_path(cid) for cid in content_ids)
+    # ast-grep skips a missing path and still exits 0, which would cache the
+    # content as scanned without lines.
+    if missing := [path for path in paths if not path.is_file()]:
+        raise StoreError(
+            f"{len(missing)} content copies missing from {store.contents_dir} "
+            f"(first: {missing[0].name}); delete the store and build again"
+        )
+    hits = scan(text, paths, store.canary_dir)
     wanted = set(content_ids)
     covered: defaultdict[str, set[int]] = defaultdict(set)
     for hit in hits:

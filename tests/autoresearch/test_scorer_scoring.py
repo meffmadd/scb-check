@@ -1,5 +1,7 @@
 """Scoring rule subsets and candidate rule files."""
 
+import shutil
+
 import pytest
 from scorer_support import RULE_A
 from scorer_support import RULE_B
@@ -12,6 +14,7 @@ from scorer_support import trend_bench
 
 from autoresearch.scorer.astgrep import AstGrepUnavailableError
 from autoresearch.scorer.commands import score
+from autoresearch.scorer.store import StoreError
 from autoresearch.scorer.store import build
 
 
@@ -151,6 +154,21 @@ def test_candidate_scan_without_working_ast_grep_raises(
 
     with pytest.raises(AstGrepUnavailableError):
         score(bench.store, str(bench.candidate("cand", RULE_A)))
+
+
+@pytest.mark.usefixtures("fakes")
+def test_candidate_scan_with_a_missing_content_copy_raises(
+    bench: Bench,
+) -> None:
+    """Candidate scan with a missing content copy raises."""
+    _overlap_store(bench)
+    shutil.rmtree(bench.store / "contents")
+    candidate = bench.candidate("cand", RULE_A)
+
+    with pytest.raises(StoreError, match="content copies missing"):
+        score(bench.store, str(candidate))
+    with pytest.raises(StoreError, match="content copies missing"):
+        score(bench.store, str(candidate))
 
 
 @pytest.mark.usefixtures("fakes")
