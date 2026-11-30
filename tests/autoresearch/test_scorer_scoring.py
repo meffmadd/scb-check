@@ -157,6 +157,22 @@ def test_candidate_scan_without_working_ast_grep_raises(
 
 
 @pytest.mark.usefixtures("fakes")
+@pytest.mark.parametrize(
+    "text", ["", "  \n\n", "---\n", "---\n---\n", "# only a comment\n"]
+)
+def test_a_candidate_without_any_rule_is_an_error(
+    bench: Bench, text: str
+) -> None:
+    """A candidate without any rule is an error."""
+    _overlap_store(bench)
+    candidate = bench.root / "empty.yaml"
+    candidate.write_text(text, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="contains no rule"):
+        score(bench.store, str(candidate))
+
+
+@pytest.mark.usefixtures("fakes")
 def test_candidate_scan_with_a_missing_content_copy_raises(
     bench: Bench,
 ) -> None:

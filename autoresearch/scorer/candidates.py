@@ -14,6 +14,9 @@ from collections.abc import Iterable
 from collections.abc import Mapping
 from pathlib import Path
 from types import MappingProxyType
+from typing import Any
+
+import yaml
 
 from autoresearch.scorer.astgrep import CANARY_ID
 from autoresearch.scorer.astgrep import scan
@@ -31,8 +34,10 @@ def candidate_lines(
     ast-grep invocation; a failed scan raises instead of matching nothing.
     """
     text = rule_file.read_text(encoding="utf-8")
-    if CANARY_ID in text:
-        raise ValueError(f"{rule_file}: rule id {CANARY_ID!r} is reserved")
+    try:
+        rule_documents(text)
+    except ValueError as exc:
+        raise ValueError(f"{rule_file}: {exc}") from exc
     digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
     cache_file = corpus.store.candidates_dir / f"{digest}.json"
     scanned: set[str] = set()
@@ -56,6 +61,27 @@ def candidate_lines(
     return MappingProxyType(
         {cid: found for cid, found in lines.items() if cid in wanted}
     )
+
+
+def rule_documents(text: str) -> tuple[dict[str, Any], ...]:
+    """The rule documents of a candidate rule file; raises `ValueError` if unusable.
+
+    A file without any rule (empty, whitespace, `---` or comments only) is
+    an error: scanned as is, it would score as matching nothing.
+    """
+    try:
+        documents = tuple(
+            item for item in yaml.safe_load_all(text) if item is not None
+        )
+    except yaml.YAMLError as exc:
+        raise ValueError(f"not valid YAML: {exc}") from exc
+    if not documents:
+        raise ValueError("contains no rule")
+    if not all(isinstance(item, dict) and "id" in item for item in documents):
+        raise ValueError("every YAML document must be a rule with an 'id'")
+    if any(item["id"] == CANARY_ID for item in documents):
+        raise ValueError(f"rule id {CANARY_ID!r} is reserved")
+    return documents
 
 
 def _scan(
