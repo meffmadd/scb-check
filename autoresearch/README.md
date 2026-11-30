@@ -9,8 +9,15 @@ Slice 1 (#39) is the offline **scorer**. It measures how steadily
 manifests for any set of ast-grep rules. Each snapshot is analysed once and
 stored; after that, scoring a rule set takes about a second.
 
+Slice 2 (#40) is the **evaluation layer**: data roles, the clean corpus,
+acceptance gates, the ledger and the final evaluation. See
+[Evaluate candidate rules](#evaluate-candidate-rules).
+
 Everything the scorer writes goes under `autoresearch/out/`, which is
-gitignored. Never commit stores, reports or benchmark code.
+gitignored. Never commit stores, reports, ledgers, the clean corpus or
+benchmark code. Two generated files are committed:
+[`splits.toml`](splits.toml) (names, versions and counts only) and the
+thresholds in [`config.toml`](config.toml).
 
 ## Build the store
 
@@ -122,6 +129,120 @@ uv run python -m autoresearch.scorer ablate --out autoresearch/out/ablation
   candidate scan also refuses to run when a content copy is missing.
 - Only one build of a store runs at a time; a second one fails at once.
 
+## Evaluate candidate rules
+
+### Data roles
+
+| Role | Contents | Store | Who reads it |
+|---|---|---|---|
+| train | `mvvault` | `stores/train` | proposers (#41) |
+| validation | about half the other problems | `stores/validation` | every round |
+| test | the other half | `stores/test`, locked | the final command only |
+| visible | nox | `stores/visible` | proposers (#41) |
+| gate | attrs, rich, pre-commit, sqlite-utils, stdlib half A | `stores/gate` | every round |
+| final | httpx, urllib3, httpie, stdlib half B | `stores/final`, locked | the final command only |
+
+A locked store is refused by every scorer command (`score`, `compare`,
+`ablate`, `parity`, `round`) and opened only by `final`. The lock is sticky.
+
+```bash
+S=/path/to/scratch   # manifests and their shared scb-check configuration
+uv run python -m autoresearch.scorer split \
+  --manifest $S/run-a.toml --manifest $S/run-b.toml          # writes splits.toml [benchmark]
+uv run python -m autoresearch.scorer corpus --config $S/run.scb-check.toml   # writes [clean]
+uv run python -m autoresearch.scorer stores \
+  --manifest $S/run-a.toml --manifest $S/run-b.toml --config $S/run.scb-check.toml
+```
+
+- `split` draws validation and test with a seed (`--seed`, default 40),
+  stratified by series length: sorted pairs, the longer member to the block
+  with fewer checkpoints, a coin on ties; problems found in one manifest
+  only form their own stratum. Totals differ by at most the longest
+  problem's length. Problems without usable checkpoints are listed as
+  `unused`. The output gives series and series lengths per block.
+- `corpus` pins each project's last stable sdist uploaded before
+  2025-01-01 (checking its SHA-256) and Python 3.12's last patch release
+  before then (MD5, the only digest python.org lists), keeps the `.py` files
+  of the importable packages only (no tests, docs, examples, vendored code
+  or `conftest.py`), and rebalances the stdlib halves when one exceeds twice
+  the other. It records release, upload date, required Python and SLOC.
+- `stores` writes one manifest set per role under `out/data/manifests/` and
+  builds the six stores under `out/data/stores/` (`--data` moves both).
+
+### A round
+
+```bash
+uv run python -m autoresearch.scorer round CANDIDATES_DIR --state autoresearch/out/state
+```
+
+`CANDIDATES_DIR` holds one folder per candidate:
+
+```
+<name>/rule.yaml       one rule: id `auto-...`, language python, a message
+                       saying why the pattern hurts and what to write instead;
+                       at most 30 lines; no files:/ignores:; severity hint,
+                       info or warning
+<name>/positive/*.py   at least 2, each matched
+<name>/negative/*.py   at least 2, none matched
+```
+
+1. A rule content (SHA-256 of `rule.yaml`) already in the ledger gets its
+   recorded verdict and no new evaluation. Rejection is final.
+2. `format`: the contract above, fixtures scanned by the scorer's own
+   ast-grep call, and an id not used by a native rule, an accepted rule or
+   another new rule of the round. A format rejection is logged but is not
+   an evaluation and not final, because fixtures can be fixed.
+3. Rule contents that flag identical validation lines are merged and share
+   one evaluation and verdict.
+4. Groups run best-first by their own mean τ over the validation series
+   where they fire, through the gates below; the first failure is the
+   verdict.
+
+| Gate | Passes when (thresholds in `config.toml`) |
+|---|---|
+| `novelty` | at least 50% of its flagged validation lines (distinct contents) are flagged by no native rule and no accepted auto rule |
+| `clean-ratio` | its validation rate is at least 2× its gate clean rate; a clean rate of 0 passes |
+| `support` | it flags a line in at least 5 validation series |
+| `trend` | its own flat-adjusted mean τ over the series where it fires is positive in at least 90% of problem resamples (resamples without a defined τ count as not positive) |
+
+A **rate** is flagged SLOC lines over SLOC lines: per problem over the
+distinct contents of all its checkpoints in all manifests, per clean project
+over its files, then averaged over problems or projects.
+
+The round writes:
+
+- `state/verdicts/round-NNNN.json`: each candidate's name and `accepted` or
+  the gate name, nothing else;
+- `state/rules/<rule id>/`: accepted rules with their fixtures;
+- `state/ledger.jsonl` (never shown to proposers): one `format` record per
+  format rejection, one `evaluation` record per evaluated group with every
+  gate's measured values, the verdict, the config digest and the seed, and
+  one `round` record. The command prints the total of distinct rule
+  contents evaluated, for a caller's budget.
+
+A demonstration or trial must use its own `--state` directory, never the
+real experiment's.
+
+### The final evaluation
+
+```bash
+uv run python -m autoresearch.scorer final --state autoresearch/out/state --i-understand-this-runs-once
+```
+
+It refuses to run when the ledger holds a final record, checks its
+preconditions, records `final-start`, and only then scores; after that, no
+round and no second final run is accepted. It reports, in `state/final/`
+and a `final` ledger record:
+
+- success, as fixed in `config.toml`: the auto set's flat-adjusted mean τ on
+  test has a 90% problem-bootstrap interval above zero, and its test rate is
+  at least 2× its rate on the final clean projects;
+- the 95% interval, auto against native and native plus auto against native
+  (differences with 95% intervals), a per-rule table (lines flagged and
+  series with a match on test, own mean τ on validation and on test, clean
+  ratio, one example match) and the share of rules whose own test τ is
+  positive.
+
 ## Known limits
 
 - **Global `sg`.** The store identity records the version of the
@@ -136,3 +257,12 @@ uv run python -m autoresearch.scorer ablate --out autoresearch/out/ablation
   the store after changing scb-check.
 - **Concurrent use.** Builds lock the store, but scoring does not. Do not
   score while a build of the same store runs.
+- **Merged candidates.** Rules merged for identical validation lines are
+  evaluated through one representative (shortest text, then lowest digest);
+  its clean-corpus hits decide `clean-ratio` for the whole group.
+- **Old syntax in clean code.** The pinned clean releases still support
+  Python versions before 3.12, so a rule built on 3.10 to 3.12 syntax passes
+  `clean-ratio` easily. This is left to the human read of accepted rules.
+- **The slice-1 store.** `out/store` (built for parity and the ablation)
+  holds every series, test included, and is not locked. Rounds and the final
+  command never read it; delete it if it should not exist.
