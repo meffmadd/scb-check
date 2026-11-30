@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 
 HEADLINES = [
     "verbosity.score",
+    "verbosity.ast_grep_score",
     "erosion.score",
     "cog_erosion.score",
     "cbo.mean",

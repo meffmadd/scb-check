@@ -14,7 +14,7 @@ Consumes shared `AnalysisResult` for metric reports and `Flags` for location-lev
 
 ## Scoring invariants
 
-- **Verbosity** is the **union** of clone SLOC lines, ast-grep SLOC lines, and structural rule SLOC lines per file, divided by total SLOC. See [`metrics/verbosity.py`](../metrics/verbosity.py). It is not a sum — lines flagged by multiple sources count once.
+- **Verbosity** is the **union** of clone SLOC lines, ast-grep SLOC lines, and structural rule SLOC lines per file, divided by total SLOC. See [`metrics/verbosity.py`](../metrics/verbosity.py). It is not a sum — lines flagged by multiple sources count once. `ast_grep_score` is the second headline: ast-grep SLOC lines alone over total SLOC, so it is measurable on a lone file or fragment.
 - **Erosion** denominator is the cyclomatic mass of **all** function-like symbols; numerator is the mass of symbols with `cyc_complexity > 10`. Symbols with `sloc <= 0` contribute mass 0.
 - **Cognitive erosion** uses the same calculation with `cog_complexity > 10` and cognitive mass.
 - **Mass** = `complexity * sqrt(sloc)`.

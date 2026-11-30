@@ -171,7 +171,7 @@ def test_metric_groups_are_native_collapsed_disclosures_in_report_order(
             if metric.startswith("syntax.")
         ]
     else:
-        assert page.group_plots["verbosity"] == ["plot-0"]
+        assert page.group_plots["verbosity"] == ["plot-0", "plot-1"]
         assert {"verbosity.total_loc", "cbo.sum"}.isdisjoint(plotted)
         assert page.payload["runs"][0]["snapshots"] == [
             serialize_report(report)

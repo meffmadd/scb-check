@@ -1,4 +1,13 @@
-"""Verbosity: the union of flagged SLOC as a share of all SLOC."""
+"""Verbosity: flagged SLOC as a share of all SLOC.
+
+`score` is the share of SLOC flagged by any source: clones, ast-grep, or
+structural rules, counting each line once. `ast_grep_score` is the share
+flagged by ast-grep alone. Ast-grep rules match within a file's syntax tree,
+so this share needs neither cross-file clone groups nor project-wide symbol
+facts, and a lone file or code fragment can be measured on its own. Rules that
+inspect enclosing code (a function, loop, decorator, or `try`) cannot fire on a
+fragment that omits it. Non-Python files add SLOC but no ast-grep lines.
+"""
 
 from collections import defaultdict
 from pathlib import Path
@@ -17,6 +26,7 @@ class Verbosity(Metric[[LineGroups, tuple[RuleFinding, ...]]]):
 
     units: ClassVar[dict[str, Unit]] = {
         "score": "fraction",
+        "ast_grep_score": "fraction",
         "files_scanned": "files",
         "total_loc": "lines",
         "flagged_loc": "lines",
@@ -25,7 +35,7 @@ class Verbosity(Metric[[LineGroups, tuple[RuleFinding, ...]]]):
         "structural_rule_loc": "lines",
         "structural_rule_findings": "findings",
     }
-    headline_fields: ClassVar[tuple[str, ...]] = ("score",)
+    headline_fields: ClassVar[tuple[str, ...]] = ("score", "ast_grep_score")
 
     def compute(
         self, lines: LineGroups, structural_findings: tuple[RuleFinding, ...]
@@ -53,6 +63,7 @@ class Verbosity(Metric[[LineGroups, tuple[RuleFinding, ...]]]):
         return MappingProxyType(
             {
                 "score": flagged_loc / total_loc if total_loc else 0.0,
+                "ast_grep_score": ast_loc / total_loc if total_loc else 0.0,
                 "files_scanned": len(lines.total_loc_by_file),
                 "total_loc": total_loc,
                 "flagged_loc": flagged_loc,
