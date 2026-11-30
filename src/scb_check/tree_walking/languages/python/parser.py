@@ -986,20 +986,18 @@ def _resolve_name(name: str, imports: dict[str, str]) -> str:
 
 
 def _cognitive_for_node(node: Node, *, nesting: int) -> int:
-    child_score = sum(
-        _cognitive_for_node(child, nesting=nesting) for child in node.children
-    )
-    if node.type == "boolean_operator":
-        return 1 + child_score
-    if node.type in _COG_JUMP_TYPES:
+    is_boolean = node.type == "boolean_operator"
+    if not is_boolean and node.type in _COG_JUMP_TYPES:
         return 1
-    if node.type in _COG_FLOW_BREAK_TYPES:
-        nested_score = sum(
-            _cognitive_for_node(child, nesting=nesting + 1)
-            for child in node.children
-        )
-        return 1 + nesting + nested_score
-    return child_score
+    is_flow_break = not is_boolean and node.type in _COG_FLOW_BREAK_TYPES
+    # Visit each child once: revisiting them per flow break is exponential.
+    child_score = sum(
+        _cognitive_for_node(child, nesting=nesting + is_flow_break)
+        for child in node.children
+    )
+    if is_flow_break:
+        return 1 + nesting + child_score
+    return is_boolean + child_score
 
 
 def _max_nesting_for_node(node: Node) -> int:
