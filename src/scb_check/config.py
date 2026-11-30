@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import tomllib
+from dataclasses import asdict
 from dataclasses import dataclass
 from dataclasses import field
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
 
@@ -38,6 +42,13 @@ def load_config(override_path: Path | None, cwd: Path) -> Config:
     if path is None:
         return Config(exclude=(), base_dir=cwd, context_lines=1)
     return _parse_config_file(path)
+
+
+def config_sha256(config: Config) -> str:
+    """Identify the effective settings, independent of how their file was spelled."""
+    resolved = replace(config, base_dir=config.base_dir.resolve())
+    settings = json.dumps(asdict(resolved), default=str, sort_keys=True)
+    return hashlib.sha256(settings.encode("utf-8")).hexdigest()
 
 
 def _discover_config(start: Path) -> Path | None:

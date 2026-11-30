@@ -348,7 +348,7 @@ def check_aligned_series(page: Any, trend: AlignedTrend) -> None:  # noqa: ANN40
     assert chart.locator(".legendtext").count() == 0
     assert (
         "τ (2/2 series): mean 0.67, median 0.67"
-        in page.locator(f"#{chart_id}-heading").inner_text()
+        in page.locator("#metric-group-verbosity > summary").inner_text()
     )
     assert chart.locator(".xtick text").all_text_contents() == [
         "third",

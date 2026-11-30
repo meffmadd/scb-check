@@ -69,6 +69,6 @@ printf 'Open this file in your browser: %s/changes.html\n' "$output"
 
 By default, a report plots only each metric's headline fields, such as `erosion.score`. `--full` also plots supporting measurements such as `verbosity.total_loc`.
 
-Open the printed file path in a browser with JavaScript enabled. Expand `verbosity` and find `total_loc`: its values are `2` and `7`, and its heading shows `τ: 1.00` for the increase. Expand `erosion` and find `score`: both values are zero, so its trend is `τ: N/A`.
+Open the printed file path in a browser with JavaScript enabled. Expand `verbosity` and find `total_loc`: its values are `2` and `7`, and its heading shows `τ: 1.00` for the increase. `erosion.score` is a headline field, so its trend is shown in the `erosion` group heading without expanding it: both values are zero, so it reads `τ: N/A`.
 
 You've measured two source trees, inspected their differences, and plotted the same results. To use your own checkpoints, continue with [Compare code across checkpoints](comparing-snapshots.md). For what these changes do—and don't—say about quality, see [Interpreting trajectories](metrics.md#interpreting-trajectories).

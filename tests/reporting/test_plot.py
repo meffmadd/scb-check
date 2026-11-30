@@ -8,7 +8,9 @@ import pytest
 from scb_check.models import AlignedTrend
 from scb_check.models import AnalysisResult
 from scb_check.models import Flags
+from scb_check.models import ReportProvenance
 from scb_check.models import SnapshotSeries
+from scb_check.reporting.plot import read_report_data
 from scb_check.reporting.plot import render_trend_html
 from scb_check.reporting.score import compute_report
 from scb_check.reporting.score import serialize_report
@@ -31,6 +33,9 @@ class ReportPage(HTMLParser):
         self.groups: dict[str, dict[str, str | None]] = {}
         self.group_plots: dict[str, list[str]] = {}
         self.active_group: str | None = None
+        self.group_headings: dict[str, str] = {}
+        self.plot_headings: dict[str, str] = {}
+        self.active_heading: tuple[dict[str, str], str] | None = None
         self.source_details: dict[str, str | None] | None = None
         self.payload: dict[str, Any] = {}
         self.active_script = False
@@ -65,6 +70,10 @@ class ReportPage(HTMLParser):
             self.active_group = group_id.removeprefix("metric-group-")
             self.groups[self.active_group] = attributes
             self.group_plots[self.active_group] = []
+        if tag == "summary" and self.active_group is not None:
+            self.active_heading = (self.group_headings, self.active_group)
+        if tag == "h4" and attributes.get("id"):
+            self.active_heading = (self.plot_headings, str(attributes["id"]))
 
     def handle_endtag(self, tag: str) -> None:
         """Stop treating script contents as JSON at the script boundary."""
@@ -72,6 +81,8 @@ class ReportPage(HTMLParser):
             self.active_script = False
         if tag == "details":
             self.active_group = None
+        if tag in {"summary", "h4"}:
+            self.active_heading = None
 
     def handle_data(self, data: str) -> None:
         """Decode raw numerical payload and retain readable page content."""
@@ -79,6 +90,9 @@ class ReportPage(HTMLParser):
             self.payload = json.loads(data)
         else:
             self.cells.append(data)
+            if self.active_heading is not None:
+                headings, key = self.active_heading
+                headings[key] = " ".join((headings.get(key, "") + " " + data).split())
 
 
 def test_offline_html_prioritizes_plots_with_paths_disclosed_once(
@@ -182,7 +196,14 @@ def test_multiseries_payload_keeps_steps_and_gaps() -> None:
         "other",
     ]
     assert page.payload["runs"][0]["paths"] == ["a", None, "a"]
-    assert set(page.payload) == {"labels", "runs", "summaries", "units"}
+    assert set(page.payload) == {
+        "labels",
+        "provenance",
+        "runs",
+        "summaries",
+        "units",
+    }
+    assert page.payload["provenance"] is None
     assert page.payload["runs"][0]["series"][0]["values"] == [0, None, 0]
     assert page.inputs == []
     problem, other = (
@@ -193,8 +214,10 @@ def test_multiseries_payload_keeps_steps_and_gaps() -> None:
     assert len(page.plot_ids) == len(problem)
 
 
-def _loc_trend(observations: dict[str, tuple[int | None, ...]]) -> AlignedTrend:
-    """Build one named series per entry, varying only `verbosity.total_loc`."""
+def _loc_trend(
+    observations: dict[str, tuple[float | None, ...]], field: str = "total_loc"
+) -> AlignedTrend:
+    """Build one named series per entry, varying only one verbosity field."""
     reports = {}
     runs = []
     for name, values in observations.items():
@@ -204,7 +227,7 @@ def _loc_trend(observations: dict[str, tuple[int | None, ...]]) -> AlignedTrend:
             report = serialize_report(
                 compute_report(AnalysisResult(Flags(), {}, ProjectIR()))
             )
-            report["verbosity"]["total_loc"] = value
+            report["verbosity"][field] = value
             reports[path] = report
             paths.append(path)
         runs.append(SnapshotSeries(name, tuple(paths)))
@@ -271,6 +294,40 @@ def test_single_series_shows_its_coefficient_instead_of_a_mean() -> None:
     assert "Values (lines) · τ: N/A" in " ".join(constant.cells)
 
 
+@pytest.mark.parametrize("full", [False, True])
+def test_headline_trend_summaries_are_readable_on_collapsed_groups(
+    *, full: bool
+) -> None:
+    """Headline summaries sit in the group heading, so no group needs opening."""
+    trend = _loc_trend(
+        {"up": (0.1, 0.2, 0.3), "flat": (0.2, 0.2, 0.2)}, field="score"
+    )
+    page = ReportPage(render_trend_html(trend, full=full))
+    summary = (
+        "τ (1/2 series): mean 1.00, median 1.00 · "
+        "flat-adjusted (2/2 series): mean 0.50, median 0.50"
+    )
+
+    assert "open" not in page.groups["verbosity"]
+    assert f"verbosity.score {summary}" in page.group_headings["verbosity"]
+    assert "τ" not in page.plot_headings["plot-0-heading"]
+    for group, fields in (("cbo", ("mean", "max")), ("erosion", ("score",))):
+        for field in fields:
+            assert f"{group}.{field} τ (0/2" in page.group_headings[group]
+    assert "total_loc" not in page.group_headings["verbosity"]
+    if full:
+        assert "τ" not in page.group_headings["syntax"]
+
+
+def test_single_series_headline_coefficient_is_in_the_group_heading() -> None:
+    """One series shows its own τ beside the headline field name."""
+    page = ReportPage(
+        render_trend_html(_loc_trend({"": (0.1, 0.2, 0.3)}, field="score"))
+    )
+    assert "verbosity.score τ: 1.00" in page.group_headings["verbosity"]
+    assert "τ" not in page.plot_headings["plot-0-heading"]
+
+
 def test_summaries_without_defined_coefficients_report_no_mean() -> None:
     """Undefined series never count as zero unless they are flat."""
     flat_and_short = ReportPage(
@@ -306,3 +363,44 @@ def test_untrusted_paths_round_trip_without_script_or_markup_injection() -> (
     assert len(page.scripts) == 3
     assert page.payload["runs"][0]["paths"] == [str(path), str(path)]
     assert str(path) in " ".join(page.cells)
+
+
+def test_embedded_provenance_and_snapshots_read_back_by_path() -> None:
+    """A written report yields its provenance and every complete snapshot again."""
+    empty = serialize_report(
+        compute_report(AnalysisResult(Flags(), {}, ProjectIR()))
+    )
+    hostile = Path("/runs/<b>'&\"x")
+    reports = {
+        hostile: {**empty, "verbosity": {**empty["verbosity"], "score": 0.1}},
+        Path("/runs/plain"): empty,
+    }
+    trend = build_aligned_trend(
+        ("1", "2"),
+        (
+            SnapshotSeries("<a>", (hostile, None)),
+            SnapshotSeries("b", (Path("/runs/plain"), hostile)),
+        ),
+        reports.__getitem__,
+    )
+    provenance = ReportProvenance(
+        scb_check_version="1.2.3",
+        include_all=True,
+        disable_sg=False,
+        config_sha256="ab" * 32,
+    )
+    read_provenance, snapshots = read_report_data(
+        render_trend_html(trend, provenance=provenance)
+    )
+    assert read_provenance == provenance
+    assert dict(snapshots) == reports
+
+
+def test_reports_without_provenance_or_data_are_not_readable() -> None:
+    """Reading back requires recorded provenance and embedded report data."""
+    report = compute_report(AnalysisResult(Flags(), {}, ProjectIR()))
+    html = render_trend_html(build_trend((Path("a"), Path("b")), lambda _: report))
+    with pytest.raises(ValueError, match="provenance"):
+        read_report_data(html)
+    with pytest.raises(ValueError, match="no embedded report data"):
+        read_report_data("<html></html>")

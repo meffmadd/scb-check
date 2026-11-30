@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from scb_check.config import ConfigError
+from scb_check.config import config_sha256
 from scb_check.config import load_config
 
 
@@ -261,3 +262,16 @@ def test_rejects_missing_config(tmp_path: Path) -> None:
 
     with pytest.raises(ConfigError, match="config path does not exist"):
         load_config(config_file, tmp_path)
+
+
+def test_config_identity_follows_effective_settings(tmp_path: Path) -> None:
+    """Equivalent sources share an identity; any effective setting changes it."""
+    (tmp_path / ".git").mkdir()
+    scb = tmp_path / "scb-check.toml"
+    scb.write_text('exclude = ["a.py"]\n', encoding="utf-8")
+    discovered = config_sha256(load_config(None, tmp_path))
+    assert discovered == config_sha256(load_config(scb, tmp_path / "elsewhere"))
+    scb.write_text('exclude = ["a.py"]\n# comment only\n', encoding="utf-8")
+    assert config_sha256(load_config(None, tmp_path)) == discovered
+    scb.write_text('exclude = ["a.py"]\ncontext = 2\n', encoding="utf-8")
+    assert config_sha256(load_config(None, tmp_path)) != discovered
