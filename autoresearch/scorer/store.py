@@ -36,6 +36,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from types import MappingProxyType
 
+from autoresearch.scorer.astgrep import checked_native_scans
 from autoresearch.scorer.astgrep import require_ast_grep
 from autoresearch.scorer.manifests import Manifest
 from autoresearch.scorer.manifests import Series
@@ -268,8 +269,9 @@ def build(
     The store is reset first when its identity differs from the current one.
     Snapshots are analysed by scb-check with `include_all` (raw hits), up to
     `jobs` at once (0: every CPU, 1: in-process), and stored as they finish.
-    Raises before analysis when ast-grep cannot run, so that a missing binary
-    never stores native rules as matching nothing.
+    Raises before analysis when ast-grep cannot run or rejects the bundled
+    rules, and for any snapshot whose native scan fails, so that native rules
+    are never stored as matching nothing.
 
     A `locked` store is refused by `load_corpus` unless it is unlocked
     explicitly. The lock is sticky: rebuilding never removes it.
@@ -282,7 +284,8 @@ def build(
     store = Store(store_dir)
     locked = locked or bool((store.read_meta() or {}).get("locked"))
     reset = _prepare(store, identity)
-    require_ast_grep(store.canary_dir)
+    with rules_file() as native_rules:
+        require_ast_grep(store.canary_dir, native_rules.read_text("utf-8"))
     store.write_meta(
         {
             "identity": asdict(identity),
@@ -357,7 +360,8 @@ def _analyse_snapshot(
 ) -> SnapshotRecord:
     """Analyse one snapshot with scb-check and store its Python contents."""
     store = Store(store_root)
-    result = analyze(path, config, include_all=True)
+    with checked_native_scans(store.canary_dir):
+        result = analyze(path, config, include_all=True)
     ensure_files_parsed(result, path)
     lines_by_rule: defaultdict[Path, defaultdict[str, set[int]]] = defaultdict(
         lambda: defaultdict(set)

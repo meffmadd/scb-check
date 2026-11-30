@@ -139,6 +139,39 @@ def test_build_refuses_to_run_without_working_ast_grep(
     assert fakes.pipeline.scanned == []
 
 
+def test_build_refuses_bundled_rules_that_ast_grep_rejects(
+    bench: Bench, fakes: Fakes
+) -> None:
+    """Build refuses bundled rules that ast-grep rejects."""
+    fakes.scorer.rejects = frozenset({RULE_A})
+    manifest = bench.manifest(
+        "run", ["1"], {"alpha": {"1": bench.snapshot("s1", {"m.py": code(1)})}}
+    )
+
+    with pytest.raises(AstGrepUnavailableError):
+        build(bench.store, (manifest,), bench.config, jobs=1)
+    assert fakes.pipeline.contents() == []
+
+
+def test_a_failed_native_scan_stores_nothing_for_that_snapshot(
+    bench: Bench, fakes: Fakes
+) -> None:
+    """A failed native scan stores nothing for that snapshot."""
+    manifest = bench.manifest(
+        "run", ["1"], {"alpha": {"1": bench.snapshot("s1", {"m.py": code(1)})}}
+    )
+    fakes.pipeline.working = False
+
+    with pytest.raises(AstGrepUnavailableError):
+        build(bench.store, (manifest,), bench.config, jobs=1)
+
+    with pytest.raises(StoreError, match="snapshot not in store"):
+        score(bench.store)
+    fakes.pipeline.working = True
+    assert build(bench.store, (manifest,), bench.config, jobs=1).analysed == 1
+    assert score(bench.store)["series"][0]["flagged_loc"] == [1]
+
+
 @pytest.mark.usefixtures("fakes")
 def test_build_refuses_extra_native_rules(
     bench: Bench, monkeypatch: pytest.MonkeyPatch

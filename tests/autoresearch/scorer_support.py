@@ -31,18 +31,23 @@ class FakeSg:
 
     scanned: list[str] = field(default_factory=list)
     working: bool = True
+    rejects: frozenset[str] = frozenset()
 
     def __call__(
         self, files: tuple[Path, ...], rules_path: Path
     ) -> tuple[AstGrepHit, ...]:
-        """Return a hit per marker whose rule id is in `rules_path`."""
-        if not self.working:
-            return ()
+        """Return a hit per marker whose rule id is in `rules_path`.
+
+        Like a failed ast-grep run, returns nothing when not `working` or
+        when the rules contain an id in `rejects`.
+        """
         ids = {
             document["id"]
             for document in yaml.safe_load_all(rules_path.read_text("utf-8"))
             if isinstance(document, dict) and "id" in document
         }
+        if not self.working or ids & self.rejects:
+            return ()
         hits = []
         for file in files:
             text = file.read_text("utf-8")
