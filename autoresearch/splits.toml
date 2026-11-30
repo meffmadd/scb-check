@@ -1,0 +1,197 @@
+# Data roles of the autoresearch experiment (#40). Generated: [benchmark]
+# by `python -m autoresearch.scorer split`, [clean] by `... corpus`.
+# Names, versions and counts only; no benchmark or corpus content.
+
+[benchmark]
+seed = 40
+manifests = [
+  "glm-5.3_pi-1.0.1_just-solve_max",
+  "pi-1.0.1_just-solve_max_2",
+]
+train = ["mvvault"]
+validation = [
+  "circuit_eval",
+  "code_search",
+  "dag_execution",
+  "datagate",
+  "dynamic_buffer",
+  "dynamic_config_service_api",
+  "eve_industry",
+  "eve_jump_planner",
+  "execution_server",
+  "file_query_tool",
+  "forge",
+  "l2m",
+  "log_query",
+  "rejector",
+  "sheeteval",
+  "sith",
+  "test_translator",
+  "trajectory_api",
+]
+test = [
+  "cfgpipe",
+  "database_migration",
+  "env_manager",
+  "etl_pipeline",
+  "eve_market_tools",
+  "eve_route_planner",
+  "file_backup",
+  "file_merger",
+  "layered_config_synthesizer",
+  "meshctl",
+  "metric_transform_lang",
+  "migrate_configs",
+  "mocked_http",
+  "pwd_manager",
+  "recli",
+  "textdrop",
+  "xjq",
+]
+unused = ["calculator"]
+
+[clean]
+cutoff = "2025-01-01T00:00:00Z"
+visible = ["nox"]
+gate = ["attrs", "rich", "pre-commit", "sqlite-utils", "stdlib-a"]
+final = ["httpx", "urllib3", "httpie", "stdlib-b"]
+
+[clean.stdlib]
+python = "3.12.8"
+moves = []
+stdlib-a = [
+  "dataclasses",
+  "pathlib",
+  "tomllib",
+  "graphlib",
+  "contextlib",
+  "concurrent.futures",
+]
+stdlib-b = [
+  "statistics",
+  "zoneinfo",
+  "enum",
+  "functools",
+  "importlib.metadata",
+  "importlib.resources",
+]
+
+[clean.stdlib.module_sloc]
+"concurrent.futures" = 1040
+contextlib = 404
+dataclasses = 753
+enum = 1424
+functools = 620
+graphlib = 117
+"importlib.metadata" = 645
+"importlib.resources" = 529
+pathlib = 845
+statistics = 584
+tomllib = 594
+zoneinfo = 728
+
+[clean.projects]
+
+[clean.projects.nox]
+role = "visible"
+release = "2024.10.9"
+uploaded = "2024-10-09T12:50:17.413769Z"
+requires_python = ">=3.8"
+sloc = 2834
+sha256 = "7aa9dc8d1c27e9f45ab046ffd1c3b2c4f7c91755304769df231308849ebded95"
+packages = ["nox"]
+
+[clean.projects.attrs]
+role = "gate"
+release = "24.3.0"
+uploaded = "2024-12-16T06:59:29.899504Z"
+requires_python = ">=3.8"
+sloc = 3009
+sha256 = "8f5c07333d543103541ba7be0e2ce16eeee8130cb0b3f9238ab904ce1e85baff"
+packages = ["attr", "attrs"]
+
+[clean.projects.rich]
+role = "gate"
+release = "13.9.4"
+uploaded = "2024-11-01T16:43:57.873975Z"
+requires_python = ">=3.8.0"
+sloc = 19778
+sha256 = "439594978a49a09530cff7ebc4b5c7103ef57baf48d5ea3184f21d9a2befa098"
+packages = ["rich"]
+
+[clean.projects.pre-commit]
+role = "gate"
+release = "4.0.1"
+uploaded = "2024-10-08T16:09:37.641462Z"
+requires_python = ">=3.9"
+sloc = 5203
+sha256 = "80905ac375958c0444c65e9cebebd948b3cdb518f335a091a670a89d652139d2"
+packages = ["pre_commit"]
+
+[clean.projects.sqlite-utils]
+role = "gate"
+release = "3.38"
+uploaded = "2024-11-23T22:49:40.308839Z"
+requires_python = ">=3.8"
+sloc = 5685
+sha256 = "1ae77b931384052205a15478d429464f6c67a3ac3b4eafd3c674ac900f623aab"
+packages = ["sqlite_utils"]
+
+[clean.projects.httpx]
+role = "final"
+release = "0.28.1"
+uploaded = "2024-12-06T15:37:23.222462Z"
+requires_python = ">=3.8"
+sloc = 5774
+sha256 = "75e98c5f16b0f35b567856f597f06ff2270a374470a5c2392242528e3e3e42fc"
+packages = ["httpx"]
+
+[clean.projects.urllib3]
+role = "final"
+release = "2.3.0"
+uploaded = "2024-12-22T07:47:30.032123Z"
+requires_python = ">=3.9"
+sloc = 6870
+sha256 = "f8c5449b3cf0861679ce7e0503c7b44b5ec981bec0d1d3795a07f1ba96f0204d"
+packages = ["urllib3"]
+
+[clean.projects.httpie]
+role = "final"
+release = "3.2.4"
+uploaded = "2024-11-01T17:31:24.588163Z"
+requires_python = ">=3.7"
+sloc = 6788
+sha256 = "302ad436c3dc14fd0d1b19d4572ef8d62b146bcd94b505f3c2521f701e2e7a2a"
+packages = ["httpie"]
+
+[clean.projects.stdlib-a]
+role = "gate"
+release = "3.12.8"
+uploaded = "2024-12-03T20:17:39Z"
+requires_python = "3.12"
+sloc = 3753
+md5 = "304473cf367fa65e450edf4b06b55fcc"
+modules = [
+  "dataclasses",
+  "pathlib",
+  "tomllib",
+  "graphlib",
+  "contextlib",
+  "concurrent.futures",
+]
+
+[clean.projects.stdlib-b]
+role = "final"
+release = "3.12.8"
+uploaded = "2024-12-03T20:17:39Z"
+requires_python = "3.12"
+sloc = 4530
+md5 = "304473cf367fa65e450edf4b06b55fcc"
+modules = [
+  "statistics",
+  "zoneinfo",
+  "enum",
+  "functools",
+  "importlib.metadata",
+  "importlib.resources",
+]
