@@ -31,7 +31,7 @@ SlopCodeBench runs provide an experimental setting with ordered source checkpoin
 
 ## Interpreting headlines
 
-HTML reports plot each metric's [headline fields](report-fields.md#check-json-report-fields) by default: the verbosity and erosion scores, and the existing per-entity means and maxima of the structural measurements. They are selected measurements, not new arithmetic, a universal slop score, or a guarantee of growth neutrality.
+HTML reports plot each metric's [headline fields](report-fields.md#check-json-report-fields) by default: the verbosity score and its ast-grep-only share, the erosion scores, and the existing per-entity means and maxima of the structural measurements. They are selected measurements, not new arithmetic, a universal slop score, or a guarantee of growth neutrality.
 
 - Scores are already shares of flagged SLOC or complexity mass.
 - Means weight every measured entity equally. Maxima expose an extreme entity, but can rise simply because a measured population grows.

@@ -40,7 +40,7 @@ uv run scb-check report snapshots/step-1 snapshots/step-2 snapshots/step-3 --out
 
 Open `changes.html` in a browser with JavaScript enabled. The report works offline. Expand a metric group to see its headline values across checkpoints and each plot's [trend summary](cli.md#trend-summaries). Its horizontal axis follows your supplied order, not elapsed time.
 
-Headlines are the verbosity and erosion scores and the structural means and maxima. To also plot supporting measurements such as populations, totals, and syntax counts, add `--full`:
+Headlines are the verbosity score and its ast-grep-only share, the erosion scores, and the structural means and maxima. To also plot supporting measurements such as populations, totals, and syntax counts, add `--full`:
 
 ```bash
 uv run scb-check report snapshots/step-1 snapshots/step-2 snapshots/step-3 --full --output changes.html

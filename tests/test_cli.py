@@ -117,6 +117,7 @@ def test_check_output_format_json(
     assert payload == {
         "verbosity": {
             "score": 0.0,
+            "ast_grep_score": 0.0,
             "files_scanned": 1,
             "total_loc": 1,
             "flagged_loc": 0,
@@ -324,6 +325,33 @@ def test_check_report_allows_disable_sg(
     assert result.exit_code == 0
     payload = json.loads(result.stdout)
     assert payload["verbosity"]["ast_grep_flagged_loc"] == 0
+
+
+def test_check_measures_ast_grep_share_of_an_indented_fragment(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A lone indented fragment file is measured without its enclosing code."""
+    fragment = tmp_path / "fragment.py"
+    fragment.write_text(
+        "    if value == True:\n        return None\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(
+        "scb_check.pipeline.run_sg",
+        lambda files, _rules_path: tuple(
+            AstGrepHit(file, 1, 1, 4, 20, "compare-to-true", "msg")
+            for file in files
+        ),
+    )
+
+    result = CliRunner().invoke(
+        main, ["check", "--output-format", "json", str(fragment)]
+    )
+
+    assert result.exit_code == 1, result.output
+    verbosity = json.loads(result.stdout)["verbosity"]
+    assert verbosity["total_loc"] == 2
+    assert verbosity["ast_grep_score"] == 0.5
 
 
 def test_check_filters_duplicates_by_line_count(

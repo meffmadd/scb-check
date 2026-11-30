@@ -132,6 +132,7 @@ def test_diff_compares_full_check_reports(trees: tuple[Path, Path]) -> None:
     assert payload["diff"] == {
         "verbosity": {
             "score": 0.0,
+            "ast_grep_score": 0.0,
             "files_scanned": 0,
             "total_loc": 1,
             "flagged_loc": 0,
@@ -452,6 +453,7 @@ def test_diff_shows_ratio_decrease_despite_growing_flagged_count(
     assert payload["diff"]["verbosity"]["score"] == pytest.approx(-0.25)
     assert payload["diff"]["verbosity"]["flagged_loc"] == 1
     assert payload["diff"]["verbosity"]["ast_grep_flagged_loc"] == 1
+    assert payload["diff"]["verbosity"]["ast_grep_score"] == pytest.approx(-0.25)
     reverse = _json_diff((tree_b, tree_a))
     assert reverse["diff"]["verbosity"]["score"] == pytest.approx(0.25)
     result = _invoke_diff(trees, "-vv")
@@ -583,6 +585,7 @@ def test_diff_preserves_three_way_verbosity_union(
     assert payload["before"] == payload["after"] == _json_check(trees[0]) == _json_check(trees[1])
     assert payload["before"]["verbosity"] == {
         "score": 0.75,
+        "ast_grep_score": 0.25,
         "files_scanned": 1,
         "total_loc": 8,
         "flagged_loc": 6,
