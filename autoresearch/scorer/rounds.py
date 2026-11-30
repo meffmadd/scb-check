@@ -40,6 +40,7 @@ from autoresearch.scorer.rates import union_lines
 from autoresearch.scorer.roles import DataLayout
 from autoresearch.scorer.roles import open_role
 from autoresearch.scorer.settings import Settings
+from autoresearch.scorer.state import AcceptedRule
 from autoresearch.scorer.state import ExperimentState
 from autoresearch.scorer.store import Corpus
 from autoresearch.scorer.store import write_json
@@ -78,22 +79,26 @@ def run_round(
     settings: Settings,
 ) -> dict[str, Any]:
     """Evaluate every candidate folder in `candidates_dir`; see the module doc."""
-    ledger = state.ledger
-    ledger.refuse_after_final("round")
+    state.ledger.refuse_after_final("round")
     validation = open_role(layout, "validation")
     gate = open_role(layout, "gate")
     require_ast_grep(validation.store.canary_dir)
     accepted = state.accepted_rules()
-    round_number = ledger.next_round()
-    time = datetime.now(UTC).isoformat(timespec="seconds")
-    common = {
-        "round": round_number,
-        "time": time,
-        "config_sha256": settings.sha256,
-        "seed": settings.seed,
-    }
+    work = _Round(state, settings, validation)
+    fresh = work.answer_known(_read_candidates(candidates_dir))
+    well_formed = work.check_formats(
+        fresh, _taken_ids(fresh, validation.native_rule_ids, accepted)
+    )
+    newly_accepted = work.run_gates(
+        _merge(well_formed, validation, settings), gate, accepted
+    )
+    for submission in newly_accepted:
+        state.add_accepted(submission)
+    return work.finish(len(accepted) + len(newly_accepted))
 
-    submissions = sorted(
+
+def _read_candidates(candidates_dir: Path) -> list[Submission]:
+    return sorted(
         (
             read_submission(folder)
             for folder in candidates_dir.iterdir()
@@ -101,34 +106,67 @@ def run_round(
         ),
         key=lambda item: item.name,
     )
-    recorded = ledger.verdicts()
-    verdicts: dict[str, str] = {}
-    answered = []
-    fresh: defaultdict[str | None, list[Submission]] = defaultdict(list)
-    for submission in submissions:
-        if submission.digest in recorded:
-            verdicts[submission.name] = recorded[submission.digest]
-            answered.append(submission.name)
-        else:
-            fresh[submission.digest].append(submission)
 
-    records: list[dict[str, Any]] = []
-    well_formed: list[list[Submission]] = []
-    taken = _taken_ids(fresh, validation.native_rule_ids, accepted)
-    for digest, members in sorted(fresh.items(), key=lambda item: str(item[0])):
-        problems = format_problems(
-            members[0],
-            max_rule_lines=settings.max_rule_lines,
-            min_positive=settings.min_positive,
-            min_negative=settings.min_negative,
-            taken_ids=taken,
-        )
-        if problems:
+
+class _Round:
+    """Verdicts and ledger records of one round as it proceeds."""
+
+    def __init__(
+        self, state: ExperimentState, settings: Settings, validation: Corpus
+    ) -> None:
+        self.state = state
+        self.settings = settings
+        self.validation = validation
+        self.number = state.ledger.next_round()
+        self.common = {
+            "round": self.number,
+            "time": datetime.now(UTC).isoformat(timespec="seconds"),
+            "config_sha256": settings.sha256,
+            "seed": settings.seed,
+        }
+        self.verdicts: dict[str, str] = {}
+        self.answered: list[str] = []
+        self.records: list[dict[str, Any]] = []
+
+    def answer_known(
+        self, submissions: list[Submission]
+    ) -> dict[str | None, list[Submission]]:
+        """Answer rule contents in the ledger; group the rest by content."""
+        recorded = self.state.ledger.verdicts()
+        fresh: defaultdict[str | None, list[Submission]] = defaultdict(list)
+        for submission in submissions:
+            if submission.digest in recorded:
+                self.verdicts[submission.name] = recorded[submission.digest]
+                self.answered.append(submission.name)
+            else:
+                fresh[submission.digest].append(submission)
+        return fresh
+
+    def check_formats(
+        self,
+        fresh: dict[str | None, list[Submission]],
+        taken: frozenset[str],
+    ) -> list[list[Submission]]:
+        """Reject malformed contents; return the well-formed ones."""
+        well_formed = []
+        for digest, members in sorted(
+            fresh.items(), key=lambda item: str(item[0])
+        ):
+            problems = format_problems(
+                members[0],
+                max_rule_lines=self.settings.max_rule_lines,
+                min_positive=self.settings.min_positive,
+                min_negative=self.settings.min_negative,
+                taken_ids=taken,
+            )
+            if not problems:
+                well_formed.append(members)
+                continue
             for member in members:
-                verdicts[member.name] = FORMAT
-            records.append(
+                self.verdicts[member.name] = FORMAT
+            self.records.append(
                 {
-                    **common,
+                    **self.common,
                     "kind": "format",
                     "digest": digest,
                     "candidates": sorted(m.name for m in members),
@@ -136,88 +174,104 @@ def run_round(
                     "verdict": FORMAT,
                 }
             )
-        else:
-            well_formed.append(members)
+        return well_formed
 
-    groups = _merge(well_formed, validation, settings)
-    covered = union_lines(
-        (
-            native_lines(validation),
-            *(rule_lines(validation, rule.rule_file) for rule in accepted),
+    def run_gates(
+        self,
+        groups: list[_Group],
+        gate: Corpus,
+        accepted: tuple[AcceptedRule, ...],
+    ) -> list[Submission]:
+        """Gate the groups best-first; return the newly accepted representatives."""
+        covered = union_lines(
+            (
+                native_lines(self.validation),
+                *(
+                    rule_lines(self.validation, rule.rule_file)
+                    for rule in accepted
+                ),
+            )
         )
-    )
-    newly_accepted = []
-    for order, group in enumerate(sorted(groups, key=lambda g: g.order_key)):
-        measures = measure(
-            validation=validation,
-            gate=gate,
-            rule_file=group.representative.rule_file,
-            lines=group.lines,
-            covered=covered,
-            trend=group.trend,
-            settings=settings,
-        )
-        outcome = verdict(measures)
-        if outcome == ACCEPTED:
-            covered = union_lines((covered, group.lines))
-            newly_accepted.append(group.representative)
-        for member in group.members:
-            verdicts[member.name] = outcome
-        records.append(
+        newly_accepted = []
+        for order, group in enumerate(
+            sorted(groups, key=lambda g: g.order_key)
+        ):
+            measures = measure(
+                validation=self.validation,
+                gate=gate,
+                rule_file=group.representative.rule_file,
+                lines=group.lines,
+                covered=covered,
+                trend=group.trend,
+                settings=self.settings,
+            )
+            outcome = verdict(measures)
+            if outcome == ACCEPTED:
+                covered = union_lines((covered, group.lines))
+                newly_accepted.append(group.representative)
+            for member in group.members:
+                self.verdicts[member.name] = outcome
+            self.records.append(
+                {
+                    **self.common,
+                    "kind": "evaluation",
+                    "digest": group.representative.digest,
+                    "digests": group.digests,
+                    "candidates": group.names,
+                    "rule_id": group.representative.rule_id,
+                    "order": order,
+                    "gates": measures,
+                    "verdict": outcome,
+                }
+            )
+        return newly_accepted
+
+    def finish(self, accepted_total: int) -> dict[str, Any]:
+        """Append the ledger records and write the verdict file."""
+        evaluated = {
+            digest
+            for record in self.records
+            if record["kind"] == "evaluation"
+            for digest in record["digests"]
+        }
+        total = self.state.ledger.evaluated_total() + len(evaluated)
+        ordered = {name: self.verdicts[name] for name in sorted(self.verdicts)}
+        self.records.append(
             {
-                **common,
-                "kind": "evaluation",
-                "digest": group.representative.digest,
-                "digests": group.digests,
-                "candidates": group.names,
-                "rule_id": group.representative.rule_id,
-                "order": order,
-                "gates": measures,
-                "verdict": outcome,
+                **self.common,
+                "kind": "round",
+                "verdicts": ordered,
+                "answered_from_ledger": self.answered,
+                "evaluated_total": total,
+                "accepted_total": accepted_total,
             }
         )
-
-    for submission in newly_accepted:
-        state.add_accepted(submission)
-    evaluated = {
-        d for r in records if r["kind"] == "evaluation" for d in r["digests"]
-    }
-    total = ledger.evaluated_total() + len(evaluated)
-    ordered = {name: verdicts[name] for name in sorted(verdicts)}
-    records.append(
-        {
-            **common,
-            "kind": "round",
+        self.state.ledger.append(self.records)
+        verdict_file = self.state.verdicts_dir / f"round-{self.number:04d}.json"
+        write_json(
+            verdict_file,
+            [
+                {"candidate": name, "verdict": value}
+                for name, value in ordered.items()
+            ],
+        )
+        return {
+            "round": self.number,
             "verdicts": ordered,
-            "answered_from_ledger": answered,
+            "verdict_file": str(verdict_file),
+            "answered_from_ledger": self.answered,
+            "evaluated_this_round": len(evaluated),
             "evaluated_total": total,
-            "accepted_total": len(accepted) + len(newly_accepted),
+            "accepted": sorted(
+                rule.rule_id for rule in self.state.accepted_rules()
+            ),
         }
-    )
-    ledger.append(records)
-    verdict_file = state.verdicts_dir / f"round-{round_number:04d}.json"
-    write_json(
-        verdict_file,
-        [
-            {"candidate": name, "verdict": value}
-            for name, value in ordered.items()
-        ],
-    )
-    return {
-        "round": round_number,
-        "verdicts": ordered,
-        "verdict_file": str(verdict_file),
-        "answered_from_ledger": answered,
-        "evaluated_this_round": len(evaluated),
-        "evaluated_total": total,
-        "accepted": sorted(rule.rule_id for rule in state.accepted_rules()),
-    }
 
 
 def _taken_ids(
     fresh: dict[str | None, list[Submission]],
     native_ids: tuple[str, ...],
-    accepted: tuple[Any, ...],
+    accepted: tuple[AcceptedRule, ...],
 ) -> frozenset[str]:
     """Ids a new content may not use: natives, accepted, and shared new ids."""
     contents_by_id: defaultdict[str, set[str | None]] = defaultdict(set)
