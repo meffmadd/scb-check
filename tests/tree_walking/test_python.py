@@ -119,3 +119,22 @@ def test_python_parser_rejects_syntax_errors(tmp_path: Path) -> None:
 
     with pytest.raises(LanguageParseError, match="failed to parse Python source"):
         PythonParser().parse(file_path, "def broken(:\n    return 1\n")
+
+
+@pytest.mark.parametrize("depth", [3, 40])
+def test_python_nested_branches_score_one_plus_nesting_each(
+    tmp_path: Path,
+    depth: int,
+) -> None:
+    """Each nested branch adds one plus its nesting level, at any depth."""
+    file_path = tmp_path / "nested.py"
+    lines = ["def compute(value):"]
+    lines += [f"{'    ' * level}if value:" for level in range(1, depth + 1)]
+    lines.append(f"{'    ' * (depth + 1)}return value")
+    source = "\n".join(lines) + "\n"
+    file_path.write_text(source, encoding="utf-8")
+
+    module = PythonParser().parse(file_path, source).module
+
+    function = next(symbol for symbol in module.symbols if symbol.name == "compute")
+    assert function.cog_complexity == depth * (depth + 1) // 2

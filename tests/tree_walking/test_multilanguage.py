@@ -463,3 +463,41 @@ def _write_source(tmp_path: Path, name: str, source: str) -> Path:
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_text(dedent(source).strip() + "\n", encoding="utf-8")
     return destination.resolve()
+
+
+_NESTED_BRANCH_SAMPLES = {
+    Language.RUST: (
+        "nested.rs",
+        "fn compute(value: i32) -> i32 {{\n{body}\n0\n}}\n",
+        "if value > 0 {",
+    ),
+    Language.JAVASCRIPT: (
+        "nested.js",
+        "function compute(value) {{\n{body}\nreturn 0;\n}}\n",
+        "if (value > 0) {",
+    ),
+    Language.CPP: (
+        "nested.cpp",
+        "int compute(int value) {{\n{body}\nreturn 0;\n}}\n",
+        "if (value > 0) {",
+    ),
+}
+
+
+@pytest.mark.parametrize("language", tuple(_NESTED_BRANCH_SAMPLES))
+@pytest.mark.parametrize("depth", [3, 40])
+def test_nested_branches_score_one_plus_nesting_each(
+    tmp_path: Path,
+    language: Language,
+    depth: int,
+) -> None:
+    """Each nested branch adds one plus its nesting level, at any depth."""
+    name, template, opener = _NESTED_BRANCH_SAMPLES[language]
+    body = "\n".join([opener] * depth + ["}"] * depth)
+    source_file = tmp_path / name
+    source_file.write_text(template.format(body=body), encoding="utf-8")
+
+    module = parse_source_file(source_file, source_file.read_text(encoding="utf-8")).module
+
+    function = next(symbol for symbol in module.symbols if symbol.name == "compute")
+    assert function.cog_complexity == depth * (depth + 1) // 2

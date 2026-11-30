@@ -1,6 +1,8 @@
 """Analyze ordered directories and atomically publish an offline HTML report."""
 
 import tomllib
+from dataclasses import fields
+from importlib import metadata
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Annotated
@@ -8,11 +10,15 @@ from typing import Annotated
 import typer
 
 from scb_check.commands.validation import ensure_files_parsed
+from scb_check.config import config_sha256
 from scb_check.config import load_config
 from scb_check.logging import configure_logging
+from scb_check.logging import get_logger
 from scb_check.models import Report
+from scb_check.models import ReportProvenance
 from scb_check.models import SnapshotSeries
 from scb_check.pipeline import analyze
+from scb_check.reporting.plot import read_report_data
 from scb_check.reporting.plot import render_trend_html
 from scb_check.reporting.score import compute_report
 from scb_check.reporting.trend import build_aligned_trend
@@ -63,6 +69,18 @@ def report(  # noqa: PLR0913
             help="Plot every report field, not only each metric's headline fields.",
         ),
     ] = False,
+    reuse: Annotated[
+        Path | None,
+        typer.Option(
+            "--reuse",
+            exists=True,
+            dir_okay=False,
+            help=(
+                "Take snapshots for matching directories from a previous report "
+                "written with the same version, flags and config."
+            ),
+        ),
+    ] = None,
     verbosity: Annotated[
         int,
         typer.Option(
@@ -79,8 +97,18 @@ def report(  # noqa: PLR0913
         steps, sources = _load_inputs(tuple(paths or ()), manifest)
         _validate_output(output)
         config = load_config(config_path, Path.cwd())
+        provenance = ReportProvenance(
+            scb_check_version=metadata.version("scb-check"),
+            include_all=include_all,
+            disable_sg=disable_sg,
+            config_sha256=config_sha256(config),
+        )
+        reused = {} if reuse is None else _reusable_snapshots(reuse, provenance)
+        _log_reuse(sources, reused)
 
         def load_snapshot(path: Path) -> Report:
+            if path in reused:
+                return reused[path]
             result = analyze(
                 path, config, include_all=include_all, disable_sg=disable_sg
             )
@@ -88,7 +116,7 @@ def report(  # noqa: PLR0913
             return compute_report(result)
 
         trend = build_aligned_trend(steps, sources, load_snapshot)
-        html = render_trend_html(trend, full=full)
+        html = render_trend_html(trend, full=full, provenance=provenance)
         _write_html(output, html)
     except (OSError, ValueError) as exc:
         typer.echo(str(exc), err=True)
@@ -170,6 +198,39 @@ def _manifest_series(
             )
         paths[step] = path
     return SnapshotSeries(name, tuple(paths.get(step) for step in steps))
+
+
+def _reusable_snapshots(
+    previous: Path, provenance: ReportProvenance
+) -> dict[Path, Report]:
+    """Read a previous report, refusing any whose snapshots were made differently."""
+    try:
+        recorded, snapshots = read_report_data(previous.read_text("utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"cannot reuse {previous}: {exc}") from exc
+    if differences := [
+        f"{item.name} (previous {getattr(recorded, item.name)!r}, "
+        f"current {getattr(provenance, item.name)!r})"
+        for item in fields(ReportProvenance)
+        if getattr(recorded, item.name) != getattr(provenance, item.name)
+    ]:
+        raise ValueError(
+            f"cannot reuse {previous}: its snapshots were produced differently: "
+            + "; ".join(differences)
+        )
+    return dict(snapshots)
+
+
+def _log_reuse(
+    sources: tuple[SnapshotSeries, ...], reused: dict[Path, Report]
+) -> None:
+    paths = {path for source in sources for path in source.paths if path is not None}
+    if reused:
+        get_logger(__name__).info(
+            "reusing %d of %d snapshot directories",
+            len(paths & reused.keys()),
+            len(paths),
+        )
 
 
 def _validate_output(output: Path) -> None:

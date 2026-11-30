@@ -594,21 +594,20 @@ def _cognitive_for_node(
     *,
     nesting: int,
 ) -> int:
+    is_boolean = _is_boolean_operation(node, config)
+    if not is_boolean and node.type in config.jump_node_types:
+        return 1
+    is_flow_break = (
+        not is_boolean and node.type in config.cognitive_flow_break_node_types
+    )
+    # Visit each child once: revisiting them per flow break is exponential.
     child_score = sum(
-        _cognitive_for_node(child, config, nesting=nesting)
+        _cognitive_for_node(child, config, nesting=nesting + is_flow_break)
         for child in node.children
     )
-    if _is_boolean_operation(node, config):
-        return 1 + child_score
-    if node.type in config.jump_node_types:
-        return 1
-    if node.type in config.cognitive_flow_break_node_types:
-        nested_score = sum(
-            _cognitive_for_node(child, config, nesting=nesting + 1)
-            for child in node.children
-        )
-        return 1 + nesting + nested_score
-    return child_score
+    if is_flow_break:
+        return 1 + nesting + child_score
+    return is_boolean + child_score
 
 
 def _is_boolean_operation(node: Node, config: TreeSitterLanguageConfig) -> bool:

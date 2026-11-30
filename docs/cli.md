@@ -63,7 +63,7 @@ See [diff JSON fields](report-fields.md#diff-json-fields) for the output contrac
 
 ## Plot reports
 
-`scb-check report PATH... [OPTIONS]` creates a self-contained HTML report from at least two source directories in supplied order. Inputs are source trees, not saved JSON or Git revisions. Repeated paths remain separate positions; inputs are neither sorted nor deduplicated.
+`scb-check report PATH... [OPTIONS]` creates a self-contained HTML report from at least two source directories in supplied order. Inputs are source trees, not saved JSON or Git revisions; [`--reuse`](#reusing-a-previous-report) can take the already computed snapshots of those trees from an earlier report. Repeated paths remain separate positions; inputs are neither sorted nor deduplicated.
 
 | Option | Behavior |
 | --- | --- |
@@ -73,6 +73,7 @@ See [diff JSON fields](report-fields.md#diff-json-fields) for the output contrac
 | `--include-all` | Include gitignored files and normally suppressed findings for every input. |
 | `--disable-sg` | Skip ast-grep checks for every input. |
 | `--full` | Plot every report field, including supporting measurements; by default only headline fields are plotted. |
+| `--reuse FILE` | Take snapshots for directories that also appear in a previous report written by `scb-check report`, analysing only the rest. See [reusing a previous report](#reusing-a-previous-report). |
 | `-v` / `--verbosity` | Info logging; repeat as `-vv` for debug logging. |
 | `--help` | Show usage. |
 
@@ -118,7 +119,7 @@ Metrics are organized into collapsible groups such as `cbo`, containing fields s
 
 #### Trend summaries
 
-Each plot heading summarizes monotonic trend with Kendall τ-b, correlating a series' values with declared step order. Missing observations are omitted; constant series and series with fewer than two observations have undefined τ, displayed as `N/A`. One series shows its own `τ`. Multiple series show:
+Each plotted field has a monotonic-trend summary using Kendall τ-b, correlating a series' values with declared step order. Summaries of headline fields appear beside the field name in the collapsed group heading, so they are readable without expanding the group; other fields plotted with `--full` show theirs in the plot heading. Missing observations are omitted; constant series and series with fewer than two observations have undefined τ, displayed as `N/A`. One series shows its own `τ`. Multiple series show:
 
 - the signed, equally weighted **mean** and **median** of the defined coefficients, with the number of contributing series out of all declared series. Opposing trends can cancel;
 - a **flat-adjusted mean and median** that also count constant series with at least two observations as zero, with their own contributor count. Series with fewer than two observations stay excluded.
@@ -127,9 +128,25 @@ These summaries are descriptive, not significance tests. The embedded report dat
 
 Unavailable values are gaps, not zeros or interpolated lines; isolated observations remain dots. Language fields cover the union of inputs, but absent snapshot language counts remain unavailable. Explicit `null` propagates. Fractions display as percentages; counts, masses, and dimensionless ratios retain metric-owned units.
 
-Plotly.js is embedded once, with no CDN or network requirement. Plots and hover require JavaScript; without it, the page explains this requirement and source directories remain accessible. Output is always HTML. `--full` is the only plot-selection option: there is no per-metric selection, `--output-format`, `--report` alias, `--min-duplicate-lines`, threshold gate, Git traversal, or browser launch.
+Plotly.js is embedded once, with no CDN or network requirement. Plots and hover require JavaScript; without it, the page explains this requirement and source directories remain accessible. Output is always HTML. `--full` is the only plot-selection option, and `--reuse` the only way to skip analysis: there is no per-metric selection, automatic cache, `--output-format`, `--report` alias, `--min-duplicate-lines`, threshold gate, Git traversal, or browser launch.
 
 Every input needs successfully parsed eligible source; parsed zero-SLOC files are valid. Individual read/parse failures warn and skip normally, but an unusable snapshot is never silently dropped. Only complete HTML is published, atomically; failure preserves any existing artifact. The output parent must already exist. See [ordered plot reports](architecture.md#ordered-plot-reports) for reporting internals and partial-coverage limits.
+
+### Reusing a previous report
+
+`--reuse PREVIOUS.html` makes `report` take each snapshot from a report that `scb-check report` wrote earlier instead of analysing its directory again. Use it to re-render after template or plot changes, where every snapshot is reused and the run takes about a second, or to extend an ongoing benchmark, where only newly finished checkpoints are analysed:
+
+```bash
+scb-check report --manifest run.toml --include-all --output run.html
+# later, after more checkpoints finish and are added to run.toml:
+scb-check report --manifest run.toml --include-all --reuse run.html --output run.html
+```
+
+A snapshot is reused when its resolved directory path appears in the previous report with a snapshot; every other directory in the current inputs is analysed normally. Paths found only in the previous report are ignored, and omitted manifest steps stay missing snapshots. Reused snapshots pass the same completeness checks as freshly computed ones. Plot selection is independent: the embedded data always holds every field, so a headline report can be reused for a `--full` one. `--output` may name the reused file itself, because the new report is published atomically after rendering.
+
+Every report records its provenance in the embedded data: the scb-check version, the `--include-all` and `--disable-sg` flags, and a SHA-256 identity of the effective configuration (including the configuration's base directory, so running without a config file from another working directory counts as a different configuration). Reuse is refused with exit code `2`, before any analysis starts, when any of these differ from the current run; the message names each difference. Reports written before provenance was recorded, files without embedded report data, and malformed data are refused the same way. Reuse never falls back to analysing everything; run without `--reuse` to regenerate.
+
+Reuse trusts the previous report. Snapshot contents are not fingerprinted, so it cannot detect files that changed inside a reused directory, and a version match cannot detect uncommitted changes to scb-check itself. Regenerate without `--reuse` after either.
 
 ## Exit codes
 
@@ -138,6 +155,6 @@ Every input needs successfully parsed eligible source; parsed zero-SLOC files ar
 | `check` | No findings | Any finding: clones, ast-grep hits, structural findings, or high-complexity functions | Usage, configuration, input, or directive errors |
 | `rule` | Rule displayed | Not used | Usage or unknown rule errors |
 | `diff` | Successful comparison, regardless of findings or delta signs | Not used | Invalid paths/config/options/directives or a side without successfully parsed eligible files |
-| `report` | Successful generation, regardless of findings | Not used | Usage, input, configuration, or output errors |
+| `report` | Successful generation, regardless of findings | Not used | Usage, input, configuration, or output errors, including refused `--reuse` reports |
 
 Failures print to stderr. `diff` produces no partial comparison on failure; `report` preserves any existing output artifact.

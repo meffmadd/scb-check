@@ -4,6 +4,7 @@ import json
 import re
 from contextlib import contextmanager
 from importlib import import_module
+from importlib import metadata
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Any
@@ -259,7 +260,7 @@ def test_manifest_relative_paths_alignment_and_positional_parity(
     assert (
         document["runs"][0]["series"] == _payload(Path("report.html"))["series"]
     )
-    assert set(document) == {"labels", "runs", "summaries", "units"}
+    assert set(document) == {"labels", "provenance", "runs", "summaries", "units"}
 
 
 @pytest.mark.parametrize(
@@ -527,6 +528,8 @@ def test_invalid_late_root_precedes_earlier_directive_failure(
         ["--config", "missing.toml"],
         ["--output", "missing/report.html"],
         ["--output", "."],
+        ["--reuse", "missing.html"],
+        ["--reuse", "."],
     ],
 )
 def test_invalid_options_or_output_do_not_create_artifact(
@@ -622,3 +625,260 @@ def test_write_failure_cleans_partial_temporary_file(
     assert "simulated disk full" in result.stderr
     assert not Path("report.html").exists()
     assert not list(Path.cwd().glob(".report.html.*.tmp"))
+
+
+_REPORT_DATA = re.compile(
+    r'(<script id="report-data" type="application/json">)(.*?)(</script>)',
+    re.DOTALL,
+)
+
+
+@pytest.fixture
+def analysed(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
+    """Record every directory the report command actually analyses."""
+    module = import_module("scb_check.commands.report")
+    calls: list[Path] = []
+    analyze = module.analyze
+
+    def recording(path: Path, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401 - transparent spy
+        calls.append(path)
+        return analyze(path, *args, **kwargs)
+
+    monkeypatch.setattr(module, "analyze", recording)
+    return calls
+
+
+def _edit_document(path: Path, change: Any) -> None:  # noqa: ANN401 - test callback
+    """Rewrite the embedded data of an existing report in place."""
+    html = path.read_text("utf-8")
+    match = _REPORT_DATA.search(html)
+    assert match
+    document = json.loads(match[2])
+    change(document)
+    path.write_text(
+        html[: match.start(2)] + json.dumps(document) + html[match.end(2) :],
+        encoding="utf-8",
+    )
+
+
+def test_payload_records_analysis_provenance(roots: tuple[Path, ...]) -> None:
+    """Every written report states the version, flags and effective config used."""
+    assert _invoke(roots).exit_code == 0
+    assert _invoke(roots, "--include-all", "--output", "all.html").exit_code == 0
+    Path("scb-check.toml").write_text('exclude = ["x.py"]\n', encoding="utf-8")
+    assert _invoke(roots, "--disable-sg", "--output", "cfg.html").exit_code == 0
+    default, everything, configured = (
+        _document(Path(name))["provenance"]
+        for name in ("report.html", "all.html", "cfg.html")
+    )
+    assert default == {
+        "scb_check_version": metadata.version("scb-check"),
+        "include_all": False,
+        "disable_sg": False,
+        "config_sha256": default["config_sha256"],
+    }
+    assert re.fullmatch(r"[0-9a-f]{64}", default["config_sha256"])
+    assert everything == {**default, "include_all": True}
+    assert configured["disable_sg"] is True
+    assert configured["config_sha256"] != default["config_sha256"]
+
+
+def test_reuse_analyses_only_directories_missing_from_previous_report(
+    flagged_roots: tuple[Path, ...], analysed: list[Path]
+) -> None:
+    """Snapshots already in the previous report are taken from it, not reanalysed."""
+    roots = flagged_roots
+    assert _invoke(roots, "--output", "fresh.html").exit_code == 0
+    assert _invoke(roots[:2], "--output", "previous.html").exit_code == 0
+    analysed.clear()
+    result = _invoke(
+        roots, "--reuse", "previous.html", "--output", "reused.html"
+    )
+    assert result.exit_code == 0, result.output
+    assert analysed == [roots[2]]
+    assert _document(Path("reused.html")) == _document(Path("fresh.html"))
+
+
+def test_full_reuse_analyses_nothing_and_reproduces_report(
+    flagged_roots: tuple[Path, ...], analysed: list[Path]
+) -> None:
+    """Re-rendering from a complete previous report yields the same artifact."""
+    assert _invoke(flagged_roots).exit_code == 0
+    analysed.clear()
+    result = _invoke(
+        flagged_roots, "--reuse", "report.html", "--output", "again.html"
+    )
+    assert result.exit_code == 0, result.output
+    assert analysed == []
+    assert Path("again.html").read_bytes() == Path("report.html").read_bytes()
+
+
+def test_reuse_trusts_previous_report_for_changed_directories(
+    roots: tuple[Path, ...], analysed: list[Path]
+) -> None:
+    """Snapshot contents are not fingerprinted: a reused path keeps its old report."""
+    assert _invoke(roots).exit_code == 0
+    (roots[0] / "sample.py").write_text("value = 1\n" * 7, encoding="utf-8")
+    analysed.clear()
+    result = _invoke(
+        roots, "--full", "--reuse", "report.html", "--output", "reused.html"
+    )
+    assert result.exit_code == 0, result.output
+    assert analysed == []
+    assert _payload(Path("reused.html"))["snapshots"][0]["verbosity"][
+        "total_loc"
+    ] == 1
+
+
+def test_headline_report_can_be_reused_for_full_report(
+    roots: tuple[Path, ...], analysed: list[Path]
+) -> None:
+    """Embedded data is always complete, so plot selection is independent of reuse."""
+    assert _invoke(roots, "--full", "--output", "fresh.html").exit_code == 0
+    assert _invoke(roots).exit_code == 0
+    analysed.clear()
+    result = _invoke(
+        roots, "--full", "--reuse", "report.html", "--output", "full.html"
+    )
+    assert result.exit_code == 0, result.output
+    assert analysed == []
+    full = _document(Path("full.html"))
+    assert full == _document(Path("fresh.html"))
+    assert "syntax.python.node_count" in {
+        item["metric"] for item in full["runs"][0]["series"]
+    }
+
+
+def test_reuse_can_overwrite_the_report_it_reads(
+    roots: tuple[Path, ...], analysed: list[Path]
+) -> None:
+    """The previous report is read before the new one is atomically published."""
+    assert _invoke(roots[:2]).exit_code == 0
+    before = _payload(Path("report.html"))["snapshots"]
+    analysed.clear()
+    result = _invoke(roots, "--reuse", "report.html")
+    assert result.exit_code == 0, result.output
+    assert analysed == [roots[2]]
+    after = _payload(Path("report.html"))
+    assert after["paths"] == [str(path) for path in roots]
+    assert after["snapshots"][:2] == before
+    assert not list(Path.cwd().glob(".report.html.*.tmp"))
+
+
+def test_reuse_with_manifest_keeps_gaps_and_ignores_other_paths(
+    roots: tuple[Path, ...], tmp_path: Path, analysed: list[Path]
+) -> None:
+    """Only current inputs are looked up; omitted steps stay missing snapshots."""
+    assert _invoke(roots).exit_code == 0
+    manifest = tmp_path / "comparison.toml"
+    manifest.write_text(
+        'steps = ["1", "2", "3"]\n[series.sparse]\n"1" = "first"\n"3" = "third"\n',
+        encoding="utf-8",
+    )
+    analysed.clear()
+    result = _invoke(
+        (), "--manifest", str(manifest), "--reuse", "report.html", "--output", "m.html"
+    )
+    assert result.exit_code == 0, result.output
+    assert analysed == []
+    run = _payload(Path("m.html"))
+    assert run["paths"] == [str(roots[0]), None, str(roots[2])]
+    assert run["snapshots"][1] is None
+    assert next(
+        item for item in run["series"] if item["metric"] == "verbosity.score"
+    )["values"] == [0, None, 0]
+
+
+@pytest.mark.parametrize(
+    ("mismatch", "diagnostic"),
+    [
+        ("include_all", "include_all"),
+        ("disable_sg", "disable_sg"),
+        ("config", "config"),
+        ("version", "scb_check_version"),
+    ],
+)
+def test_reuse_refuses_different_provenance_before_analysis(
+    roots: tuple[Path, ...],
+    analysed: list[Path],
+    mismatch: str,
+    diagnostic: str,
+) -> None:
+    """Snapshots produced under other settings or code are never mixed in."""
+    assert _invoke(roots).exit_code == 0
+    options: list[str] = []
+    if mismatch == "include_all":
+        options.append("--include-all")
+    elif mismatch == "disable_sg":
+        options.append("--disable-sg")
+    elif mismatch == "config":
+        Path("scb-check.toml").write_text('exclude = ["x.py"]\n', encoding="utf-8")
+    else:
+        _edit_document(
+            Path("report.html"),
+            lambda document: document["provenance"].update(
+                scb_check_version="0.0.0"
+            ),
+        )
+    Path("out.html").write_text("existing artifact", encoding="utf-8")
+    analysed.clear()
+    result = _invoke(
+        roots, *options, "--reuse", "report.html", "--output", "out.html"
+    )
+    assert result.exit_code == 2
+    assert diagnostic in result.stderr
+    assert "report.html" in result.stderr
+    assert analysed == []
+    assert Path("out.html").read_text("utf-8") == "existing artifact"
+
+
+def _drop_provenance(document: dict[str, Any]) -> None:
+    del document["provenance"]
+
+
+def _drop_required_field(document: dict[str, Any]) -> None:
+    del document["runs"][0]["snapshots"][0]["verbosity"]["total_loc"]
+
+
+def _flatten_group(document: dict[str, Any]) -> None:
+    document["runs"][0]["snapshots"][0]["verbosity"] = [1, 2]
+
+
+def _empty_document(document: dict[str, Any]) -> None:
+    document.clear()
+
+
+@pytest.mark.parametrize(
+    ("damage", "diagnostic"),
+    [
+        (_drop_provenance, "provenance"),
+        (_drop_required_field, "total_loc"),
+        (_flatten_group, "verbosity"),
+        (_empty_document, "provenance"),
+        ("not a report", "no embedded report data"),
+        (
+            '<script id="report-data" type="application/json">{</script>',
+            "malformed",
+        ),
+    ],
+)
+def test_reuse_refuses_unusable_previous_reports(
+    roots: tuple[Path, ...],
+    analysed: list[Path],
+    damage: Any,  # noqa: ANN401 - document edit or replacement text
+    diagnostic: str,
+) -> None:
+    """Pre-provenance, foreign and damaged files never fall back to full analysis."""
+    previous = Path("previous.html")
+    if isinstance(damage, str):
+        previous.write_text(damage, encoding="utf-8")
+    else:
+        assert _invoke(roots, "--output", str(previous)).exit_code == 0
+        _edit_document(previous, damage)
+    analysed.clear()
+    result = _invoke(roots, "--reuse", str(previous))
+    assert result.exit_code == 2
+    assert diagnostic in result.stderr
+    assert "previous.html" in result.stderr
+    assert analysed == []
+    assert not Path("report.html").exists()

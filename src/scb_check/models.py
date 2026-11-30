@@ -42,6 +42,16 @@ class SnapshotSeries:
 
 
 @dataclass(frozen=True, slots=True)
+class ReportProvenance:
+    """What produced an HTML report's snapshots; reuse requires an exact match."""
+
+    scb_check_version: str
+    include_all: bool
+    disable_sg: bool
+    config_sha256: str
+
+
+@dataclass(frozen=True, slots=True)
 class Trend:
     """Ordered numerical snapshots and context, without analysis IR or chart options."""
 
