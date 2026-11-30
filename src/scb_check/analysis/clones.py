@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from bisect import bisect_left
 from collections.abc import Callable
 from dataclasses import dataclass
 from itertools import groupby
@@ -78,7 +79,7 @@ class _CloneScanContext:
 
     file: Path
     source_lines: tuple[str, ...]
-    sloc_lines: frozenset[int]
+    sorted_sloc_lines: tuple[int, ...]
     min_body_statements: int
     language: Language
 
@@ -119,7 +120,7 @@ def detect_clones(
                 _CloneScanContext(
                     file=parsed.file,
                     source_lines=tuple(parsed.source.splitlines()),
-                    sloc_lines=parsed.module.sloc_lines,
+                    sorted_sloc_lines=tuple(sorted(parsed.module.sloc_lines)),
                     min_body_statements=min_body_statements,
                     language=parsed.module.language,
                 ),
@@ -278,8 +279,14 @@ def _is_body_statement(node: Node, context: _CloneScanContext) -> bool:
             context.language is Language.PYTHON
             and _is_plain_string_statement(node)
         )
-        and any(start_line <= line <= end_line for line in context.sloc_lines)
+        and _has_sloc_line(context.sorted_sloc_lines, start_line, end_line)
     )
+
+
+def _has_sloc_line(sorted_sloc_lines: tuple[int, ...], start_line: int, end_line: int) -> bool:
+    """Return whether any SLOC line falls in `start_line..end_line`, in logarithmic time."""
+    index = bisect_left(sorted_sloc_lines, start_line)
+    return index < len(sorted_sloc_lines) and sorted_sloc_lines[index] <= end_line
 
 
 def _is_type_checking_block(node: Node) -> bool:
