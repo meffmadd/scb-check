@@ -24,6 +24,8 @@ from autoresearch.scorer.store import Corpus
 from autoresearch.scorer.store import StoreError
 from autoresearch.scorer.store import write_json
 
+_PATH_GLOBS = ("files", "ignores")
+
 
 def candidate_lines(
     corpus: Corpus, rule_file: Path, content_ids: Iterable[str]
@@ -67,7 +69,9 @@ def rule_documents(text: str) -> tuple[dict[str, Any], ...]:
     """The rule documents of a candidate rule file; raises `ValueError` if unusable.
 
     A file without any rule (empty, whitespace, `---` or comments only) is
-    an error: scanned as is, it would score as matching nothing.
+    an error: scanned as is, it would score as matching nothing. So is a
+    rule with `files:` or `ignores:` globs, which cannot match the store's
+    digest-named copies as they would match the original paths.
     """
     try:
         documents = tuple(
@@ -81,6 +85,13 @@ def rule_documents(text: str) -> tuple[dict[str, Any], ...]:
         raise ValueError("every YAML document must be a rule with an 'id'")
     if any(item["id"] == CANARY_ID for item in documents):
         raise ValueError(f"rule id {CANARY_ID!r} is reserved")
+    if globs := sorted(
+        {key for item in documents for key in _PATH_GLOBS if key in item}
+    ):
+        raise ValueError(
+            f"path globs are not supported ({', '.join(globs)}): content "
+            "copies are named by digest in one flat directory"
+        )
     return documents
 
 

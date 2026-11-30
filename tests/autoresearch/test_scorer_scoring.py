@@ -173,6 +173,23 @@ def test_a_candidate_without_any_rule_is_an_error(
 
 
 @pytest.mark.usefixtures("fakes")
+@pytest.mark.parametrize("key", ["files", "ignores"])
+def test_a_candidate_with_path_globs_is_an_error(
+    bench: Bench, key: str
+) -> None:
+    """A candidate with path globs is an error."""
+    _overlap_store(bench)
+    candidate = bench.candidate("globbed", RULE_A)
+    candidate.write_text(
+        candidate.read_text("utf-8") + f"{key}:\n  - 'src/**/*.py'\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="path globs are not supported"):
+        score(bench.store, str(candidate))
+
+
+@pytest.mark.usefixtures("fakes")
 def test_candidate_scan_with_a_missing_content_copy_raises(
     bench: Bench,
 ) -> None:
