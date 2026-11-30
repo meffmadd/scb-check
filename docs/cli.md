@@ -74,6 +74,7 @@ See [diff JSON fields](report-fields.md#diff-json-fields) for the output contrac
 | `--disable-sg` | Skip ast-grep checks for every input. |
 | `--full` | Plot every report field, including supporting measurements; by default only headline fields are plotted. |
 | `--reuse FILE` | Take snapshots for directories that also appear in a previous report written by `scb-check report`, analysing only the rest. See [reusing a previous report](#reusing-a-previous-report). |
+| `--jobs N` | Analyse up to `N` snapshots at once in separate processes. Defaults to `0`, which uses every available CPU; `--jobs 1` analyses in the main process, one snapshot at a time. Results do not depend on `N`. See [parallel analysis](#parallel-analysis). |
 | `-v` / `--verbosity` | Info logging; repeat as `-vv` for debug logging. |
 | `--help` | Show usage. |
 
@@ -112,6 +113,10 @@ Missing snapshots interrupt plotted lines and are omitted from trend coefficient
 ### Analysis and output
 
 One configuration and equal analysis flags apply to every snapshot, with ordinary `check`/`diff` semantics. Tree-local configs are not loaded separately. By default, exclusions and suppressions apply and ast-grep runs normally. `--include-all` includes ignored, informational, and boundary-suppressed findings, but configured excludes and default excluded directories still apply.
+
+#### Parallel analysis
+
+By default, snapshots that are not [reused](#reusing-a-previous-report) are analysed in worker processes, one per available CPU (`--jobs 0`), or at most `N` with `--jobs N`; each directory is analysed once even when it repeats. A pool is started only when at least two snapshots need analysis, and `--jobs 1` keeps all analysis in the main process. The report is byte-identical for every `N`: order, gaps, and comparisons follow the declared inputs, not completion order. If any snapshot is unusable, snapshots not yet started are cancelled, the earliest failing input in declared order is reported, and nothing is published. Each worker runs its own ast-grep process and holds one snapshot's analysis, so peak memory grows with `N`; lower `--jobs` if memory is tight. Worker log messages go to stderr directly and may interleave.
 
 By default, each metric's declared [headline fields](report-fields.md#check-json-report-fields) get one line plot of their values; syntax has none. With `--full`, every field in the full check report, including populations, totals, sums, and per-language fields, gets a plot. Both modes apply the same selection to every series, and the embedded report data always contain complete snapshots and comparisons. The x-axis is evenly spaced, not elapsed time. Positional labels include index and directory basename; manifest labels are the declared steps. Hover shows the series, input label, plotted value with its unit, and the series' Kendall τ-b. Full resolved paths appear once in a collapsed **Source directories** list; there are no per-plot tables.
 
