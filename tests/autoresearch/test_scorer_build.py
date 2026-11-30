@@ -139,6 +139,21 @@ def test_build_refuses_to_run_without_working_ast_grep(
     assert fakes.pipeline.scanned == []
 
 
+def test_a_build_after_a_failed_ast_grep_check_succeeds(
+    bench: Bench, fakes: Fakes
+) -> None:
+    """A build after a failed ast-grep check succeeds."""
+    manifest = bench.manifest(
+        "run", ["1"], {"alpha": {"1": bench.snapshot("s1", {"m.py": code(1)})}}
+    )
+    fakes.scorer.working = False
+    with pytest.raises(AstGrepUnavailableError):
+        build(bench.store, (manifest,), bench.config, jobs=1)
+    fakes.scorer.working = True
+
+    assert build(bench.store, (manifest,), bench.config, jobs=1).analysed == 1
+
+
 def test_build_refuses_bundled_rules_that_ast_grep_rejects(
     bench: Bench, fakes: Fakes
 ) -> None:

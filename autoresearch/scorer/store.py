@@ -284,8 +284,8 @@ def build(
     store = Store(store_dir)
     locked = locked or bool((store.read_meta() or {}).get("locked"))
     reset = _prepare(store, identity)
-    with rules_file() as native_rules:
-        require_ast_grep(store.canary_dir, native_rules.read_text("utf-8"))
+    # Metadata first, so that a failed check leaves a store, not a directory
+    # that the next build refuses as foreign.
     store.write_meta(
         {
             "identity": asdict(identity),
@@ -294,6 +294,8 @@ def build(
             "locked": locked,
         }
     )
+    with rules_file() as native_rules:
+        require_ast_grep(store.canary_dir, native_rules.read_text("utf-8"))
     paths = _snapshot_paths(manifests)
     pending = tuple(path for path in paths if not store.has_snapshot(path))
     analyse = partial(_analyse_snapshot, config=config, store_root=store.root)
