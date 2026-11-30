@@ -51,6 +51,7 @@ The package separates these responsibilities. Before editing in one, read its `A
 - [`src/scb_check/reporting/`](src/scb_check/reporting/AGENTS.md): report composition, comparison, serialization, and rendering
 - [`src/scb_check/commands`](src/scb_check/commands/AGENTS.md): the command implementations for the CLI.
 - [`docs/`](docs/AGENTS.md): maintainer guides for architecture, tree walking, development status, and change approaches.
+- [`autoresearch/`](autoresearch/AGENTS.md): rule-discovery experiment tooling (#38), outside the package; imports scb-check as a library and never changes `src/`.
 
 - Top level (boundaries): [`cli.py`](src/scb_check/cli.py), [`pipeline.py`](src/scb_check/pipeline.py), [`config.py`](src/scb_check/config.py), [`walker.py`](src/scb_check/walker.py), [`logging.py`](src/scb_check/logging.py); shared dataclasses in [`models.py`](src/scb_check/models.py).
 
