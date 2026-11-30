@@ -148,6 +148,7 @@ def test_compare_resamples_the_series_of_one_problem_together(
     bench: Bench,
 ) -> None:
     """Compare resamples the series of one problem together."""
+
     # In `first`, RULE_A rises and RULE_B falls; in `second` it is the other
     # way round, so A - B is +2 and -2 within problem alpha and cancels
     # in every resample that keeps the two series together.
@@ -195,7 +196,10 @@ def test_ablation_counts_a_snapshot_shared_by_two_series_once(
         "run",
         ["1", "2"],
         {
-            "alpha": {"1": shared, "2": bench.snapshot("a2", {"m.py": code(3)})},
+            "alpha": {
+                "1": shared,
+                "2": bench.snapshot("a2", {"m.py": code(3)}),
+            },
             "beta": {"1": shared},
         },
     )

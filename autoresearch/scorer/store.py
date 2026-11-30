@@ -16,6 +16,7 @@ ast-grep sees the same language for the copy as for the original.
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -23,10 +24,12 @@ import shutil
 from collections import defaultdict
 from collections.abc import Callable
 from collections.abc import Iterable
+from collections.abc import Iterator
 from collections.abc import Mapping
 from concurrent.futures import Future
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures import as_completed
+from contextlib import contextmanager
 from dataclasses import asdict
 from dataclasses import dataclass
 from functools import partial
@@ -55,6 +58,7 @@ from scb_check.tree_walking.models import Language
 STORE_FORMAT = 1
 _EXTRA_RULES_ENV = "SCB_CHECK_EXTRA_SLOP_RULES"
 _META = "store.json"
+_BUILD_LOCK = ".build.lock"
 
 
 class StoreError(ValueError):
@@ -275,6 +279,8 @@ def build(
 
     A `locked` store is refused by `load_corpus` unless it is unlocked
     explicitly. The lock is sticky: rebuilding never removes it.
+
+    Only one build of a store runs at a time; a second one raises at once.
     """
     _refuse_extra_rules()
     config_path = config_path.resolve()
@@ -282,8 +288,39 @@ def build(
     manifests = load_manifests(
         tuple(path.absolute() for path in manifest_paths)
     )
-    identity = current_identity(config)
     store = Store(store_dir)
+    with _exclusive_build(store):
+        return _build(
+            store, manifests, config_path, config, jobs, locked=locked
+        )
+
+
+@contextmanager
+def _exclusive_build(store: Store) -> Iterator[None]:
+    store.root.mkdir(parents=True, exist_ok=True)
+    with (store.root / _BUILD_LOCK).open("a") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise StoreError(
+                f"another build of {store.root} is running"
+            ) from exc
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def _build(  # noqa: PLR0913 - the inputs of one build
+    store: Store,
+    manifests: tuple[Manifest, ...],
+    config_path: Path,
+    config: Config,
+    jobs: int,
+    *,
+    locked: bool,
+) -> BuildResult:
+    identity = current_identity(config)
     locked = locked or bool((store.read_meta() or {}).get("locked"))
     reset = _prepare(store, identity)
     # Metadata first, so that a failed check leaves a store, not a directory
@@ -321,7 +358,9 @@ def _refuse_extra_rules() -> None:
 def _prepare(store: Store, identity: Identity) -> bool:
     meta = store.read_meta()
     if meta is None:
-        if store.root.exists() and any(store.root.iterdir()):
+        if store.root.exists() and any(
+            item.name != _BUILD_LOCK for item in store.root.iterdir()
+        ):
             raise StoreError(f"not a scorer store and not empty: {store.root}")
         store.root.mkdir(parents=True, exist_ok=True)
         return False

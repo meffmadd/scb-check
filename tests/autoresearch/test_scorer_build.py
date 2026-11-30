@@ -1,5 +1,6 @@
 """Building stores: agreement with scb-check, incremental builds, invalidation."""
 
+import fcntl
 from pathlib import Path
 
 import pytest
@@ -256,3 +257,21 @@ def test_a_symlinked_manifest_resolves_paths_against_its_own_directory(
     build(bench.store, (link,), bench.config, jobs=1)
 
     assert score(bench.store)["series"][0]["flagged_loc"] == [1]
+
+
+@pytest.mark.usefixtures("fakes")
+def test_a_second_concurrent_build_of_a_store_is_refused(bench: Bench) -> None:
+    """A second concurrent build of a store is refused."""
+    manifest = bench.manifest(
+        "run", ["1"], {"alpha": {"1": bench.snapshot("s1", {"m.py": code(1)})}}
+    )
+    build(bench.store, (manifest,), bench.config, jobs=1)
+    lock = next(path for path in bench.store.iterdir() if "lock" in path.name)
+
+    with lock.open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(StoreError, match="another build"):
+            build(bench.store, (manifest,), bench.config, jobs=1)
+        fcntl.flock(handle, fcntl.LOCK_UN)
+
+    assert build(bench.store, (manifest,), bench.config, jobs=1).analysed == 0
