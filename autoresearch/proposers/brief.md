@@ -1,6 +1,6 @@
 You are one of three independent researchers looking for new static-analysis rules. Your work is scored automatically; no person reads your reasoning.
 
-**What we are looking for.** AI coding agents were given programming problems that grow in steps: each checkpoint adds requirements to the code from the previous one. As the code is extended, patterns appear that make it harder to read and maintain: bad habits that pile up over time. We want ast-grep rules that detect such patterns. A good rule is simple, matches a pattern that hurts readability or maintainability, has a better alternative you can name, becomes more frequent as the code grows, and is rare in well-reviewed code.
+**What we are looking for.** AI coding agents were given programming problems that grow in steps: each checkpoint adds requirements to the code from the previous one. As the code is extended, patterns appear that make it harder to read and maintain: bad habits that pile up over time. We want ast-grep rules that detect such patterns. A good rule is simple, matches a pattern that hurts readability or maintainability, has a better alternative you can name, becomes more frequent as the code grows, and is rare in well-reviewed code. A rule may not depend on how large the file is or on how far down the file the code sits.
 
 **What you can see.**
 - `train/mvvault/`: one problem, solved by two different agents, six checkpoints each. This is the only benchmark code you will ever see.
@@ -28,4 +28,4 @@ Consequences worth thinking about: a rule tied to this one problem's domain will
 
 Run `preflight outbox/<n>` before you finish. It checks the format and shows how the rule behaves on the code you can see: how much of what it flags is already covered, its rate in the training code against `clean/nox/`, and the flagged share at each checkpoint.
 
-**Working well.** Compare consecutive checkpoints to see what the agents added and how the code got worse. Prefer one clear pattern per rule over a clever combination. A changed version of a rejected rule counts as a new submission, so change it for a reason. Submitting fewer than five strong candidates is better than five weak ones. Finish by updating `notes.md`.
+**Working well.** Compare consecutive checkpoints to see what the agents added and how the code got worse. Prefer one clear pattern per rule over a clever combination. A changed version of a rejected rule counts as a new submission, so change it for a reason. A new rule that reuses the mechanism of an accepted rule with a different pattern adds little. Look for a different kind of problem instead. Submitting fewer than five strong candidates is better than five weak ones. Finish by updating `notes.md`.
