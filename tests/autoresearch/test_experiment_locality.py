@@ -467,7 +467,12 @@ def real(tmp_path_factory: pytest.TempPathFactory) -> Experiment:
         )
 
 
-def _round(real: Experiment, root: Path, level: str | None) -> Run:
+def _round(
+    real: Experiment,
+    root: Path,
+    level: str | None,
+    rules: dict[str, tuple[str, str, str]] | None = None,
+) -> Run:
     settings = write_settings(
         root / "config.toml",
         locality=None
@@ -480,12 +485,14 @@ def _round(real: Experiment, root: Path, level: str | None) -> Run:
         },
     )
     run = Run(real, ExperimentState(root / "state"), root / "candidates")
-    for name, rule in ROUND_RULES.items():
+    candidates = rules or {
+        name: (rule, *FIXTURES[name]) for name, rule in ROUND_RULES.items()
+    }
+    for name, (rule, positive, negative) in candidates.items():
         folder = root / "candidates" / name
         (folder / "positive").mkdir(parents=True)
         (folder / "negative").mkdir()
         (folder / "rule.yml").write_text(rule.lstrip(), encoding="utf-8")
-        positive, negative = FIXTURES[name]
         for index in range(2):
             (folder / "positive" / f"p{index}.py").write_text(positive)
             (folder / "negative" / f"n{index}.py").write_text(negative)
@@ -1015,3 +1022,59 @@ def test_finding_the_units_of_many_matches_takes_linear_time(
 
     assert found == list(range(count))
     assert time.perf_counter() - started < 2.0
+
+
+LATE_NONE = """
+id: auto-late-none
+language: python
+severity: info
+message: Compare with None by identity.
+rule:
+  pattern: $A == None
+  inside:
+    kind: function_definition
+    stopBy: end
+    follows: {kind: function_definition, stopBy: end}
+"""
+
+LOCAL_NONE = """
+id: auto-local-none
+language: python
+severity: info
+message: >-
+  Equality with None calls __eq__, which a class may override; compare with
+  None by identity (`is None`), which says what is meant and cannot be
+  fooled.
+rule:
+  pattern: $A == None
+  inside: {kind: function_definition, stopBy: end}
+"""
+
+
+def test_rules_flagging_the_same_lines_get_their_own_locality(
+    real: Experiment, tmp_path: Path
+) -> None:
+    """A local rule is not rejected for a shorter non-local twin."""
+    assert len(LATE_NONE) < len(LOCAL_NONE)
+    rules = {
+        "late": (
+            LATE_NONE,
+            "def a():\n    pass\n\n\ndef b(x):\n    return x == None\n",
+            "def a(x):\n    return x == None\n",
+        ),
+        "local": (
+            LOCAL_NONE,
+            "def f(x):\n    return x == None\n",
+            "def f(x):\n    return x is None\n",
+        ),
+    }
+
+    run = _round(real, tmp_path, "function", rules)
+
+    verdicts = _verdict_file(run)
+    assert verdicts["late"]["verdict"] == "locality"
+    assert verdicts["local"]["verdict"] == "accepted"
+    assert (verdicts["late"]["survival"], verdicts["local"]["survival"]) == (
+        0.0,
+        1.0,
+    )

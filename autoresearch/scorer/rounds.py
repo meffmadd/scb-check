@@ -8,7 +8,9 @@
    with the same rule content can differ in their fixtures.
 3. Well-formed rule contents that flag exactly the same validation lines are
    merged; the shortest rule text (then the lowest digest) represents them.
-   Contents that flag no validation line are not merged.
+   Contents that flag no validation line are not merged. At levels other
+   than `file`, every content's locality is measured first and contents
+   with different locality outcomes are not merged.
 4. Merged groups are ordered by their own mean τ over the validation series
    where they fire, highest first (ties by digest), and run through the
    scored gates in that order (`locality` first, at levels other than
@@ -40,13 +42,13 @@ from autoresearch.scorer.astgrep import require_ast_grep
 from autoresearch.scorer.binding import current_binding
 from autoresearch.scorer.binding import require_binding
 from autoresearch.scorer.gates import FORMAT
-from autoresearch.scorer.gates import LOCALITY
 from autoresearch.scorer.gates import OwnTrend
 from autoresearch.scorer.gates import measure
 from autoresearch.scorer.gates import own_trend
 from autoresearch.scorer.gates import verdict
 from autoresearch.scorer.ledger import ACCEPTED
 from autoresearch.scorer.ledger import FinalLockError
+from autoresearch.scorer.locality import measure_locality
 from autoresearch.scorer.rates import clean_mean_rate
 from autoresearch.scorer.rates import native_lines
 from autoresearch.scorer.rates import rule_lines
@@ -126,8 +128,12 @@ def _run_round(
         fresh, _taken_ids(fresh, validation.native_rule_ids, accepted)
     )
     scannable = work.scan_round_data(well_formed, gate)
+    localities = _localities(scannable, validation, settings)
     newly_accepted = work.run_gates(
-        _merge(scannable, validation, settings), gate, accepted
+        _merge(scannable, validation, settings, localities),
+        gate,
+        accepted,
+        localities,
     )
     for submission in newly_accepted:
         state.stage_accepted(submission)
@@ -265,6 +271,7 @@ class _Round:
         groups: list[_Group],
         gate: Corpus,
         accepted: tuple[AcceptedRule, ...],
+        localities: dict[str, dict[str, Any]],
     ) -> list[Submission]:
         """Gate the groups best-first; return the newly accepted representatives."""
         covered = union_lines(
@@ -288,6 +295,7 @@ class _Round:
                 covered=covered,
                 trend=group.trend,
                 settings=self.settings,
+                locality=localities.get(str(group.representative.digest)),
             )
             outcome = verdict(measures)
             if outcome == ACCEPTED:
@@ -295,10 +303,10 @@ class _Round:
                 newly_accepted.append(group.representative)
             for member in group.members:
                 self.verdicts[member.name] = outcome
-                if LOCALITY in measures:
+                if own := localities.get(str(member.digest)):
                     self.locality[member.name] = {
-                        "survival": measures[LOCALITY]["survival"],
-                        "extra": measures[LOCALITY]["extra_share"],
+                        "survival": own["survival"],
+                        "extra": own["extra_share"],
                     }
             self.records.append(
                 {
@@ -379,26 +387,54 @@ def _taken_ids(
     )
 
 
-type _MergeKey = frozenset[tuple[str, int]] | str
+type _MergeKey = tuple[frozenset[tuple[str, int]], bool | None] | str
+
+
+def _localities(
+    well_formed: list[list[Submission]],
+    validation: Corpus,
+    settings: Settings,
+) -> dict[str, dict[str, Any]]:
+    """The locality gate of every rule content, by digest (none at `file`).
+
+    Locality depends on how a rule behaves on fragments, not on the lines it
+    flags, so each content is measured, before any merging.
+    """
+    if settings.locality is None:
+        return {}
+    return {
+        str(members[0].digest): measure_locality(
+            validation, members[0].rule_file, settings.locality
+        )
+        for members in well_formed
+    }
 
 
 def _merge(
     well_formed: list[list[Submission]],
     validation: Corpus,
     settings: Settings,
+    localities: dict[str, dict[str, Any]],
 ) -> list[_Group]:
-    """Group rule contents by identical validation lines.
+    """Group rule contents by identical validation lines and locality outcome.
 
     Contents that flag no validation line are never merged: nothing ties
-    them together, and their clean hits differ.
+    them together, and their clean hits differ. Contents whose locality
+    outcome differs are not merged either, so each gets its own.
     """
     by_lines: defaultdict[_MergeKey, list[Submission]] = defaultdict(list)
     lines_of: dict[_MergeKey, dict[str, frozenset[int]]] = {}
     for members in well_formed:
         lines = rule_lines(validation, members[0].rule_file)
-        key: _MergeKey = frozenset(
+        flagged = frozenset(
             (cid, line) for cid, found in lines.items() for line in found
-        ) or str(members[0].digest)
+        )
+        own = localities.get(str(members[0].digest))
+        key: _MergeKey = (
+            (flagged, None if own is None else bool(own["pass"]))
+            if flagged
+            else str(members[0].digest)
+        )
         by_lines[key].extend(members)
         lines_of[key] = lines
     groups = []

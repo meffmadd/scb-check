@@ -128,12 +128,14 @@ def measure(  # noqa: PLR0913 - the gates' inputs
     covered: LineMap,
     trend: OwnTrend,
     settings: Settings,
+    locality: Mapping[str, Any] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Every scored gate's values and outcome for one rule.
 
     `lines` are the rule's validation lines, `covered` the validation lines
     of native rules and accepted auto rules, `trend` its own validation trend.
-    `locality` is measured only when the settings restrict the level.
+    `locality` is measured only when the settings restrict the level;
+    a value measured before (see `rounds._merge`) is used as given.
     """
     flagged = line_count(lines)
     novel = sum(
@@ -143,15 +145,10 @@ def measure(  # noqa: PLR0913 - the gates' inputs
     bench = mean_rate(validation, lines)
     clean_lines = rule_lines(gate, rule_file)
     clean = clean_mean_rate(gate, clean_lines)
-    locality = (
-        {}
-        if settings.locality is None
-        else {
-            LOCALITY: measure_locality(validation, rule_file, settings.locality)
-        }
-    )
+    if settings.locality is not None and locality is None:
+        locality = measure_locality(validation, rule_file, settings.locality)
     return {
-        **locality,
+        **({} if locality is None else {LOCALITY: dict(locality)}),
         "novelty": {
             "flagged_lines": flagged,
             "novel_lines": novel,

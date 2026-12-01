@@ -229,7 +229,9 @@ uv run python -m autoresearch.scorer round CANDIDATES_DIR --state autoresearch/o
    round stops).
 3. Rule contents that flag identical validation lines are merged and share
    one evaluation and verdict. Contents that flag no validation line are
-   never merged.
+   never merged. At levels `function` and `line` each content's locality is
+   measured on its own first, and only contents with the same locality
+   outcome are merged, so a local rule is never judged by a non-local twin.
 4. Groups run best-first by their own mean τ over the validation series
    where they fire, through the gates below; the first failure is the
    verdict.
