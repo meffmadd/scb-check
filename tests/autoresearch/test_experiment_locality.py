@@ -10,6 +10,7 @@ every candidate scan uses the real binary.
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,9 @@ from experiment_support import write_settings
 from scorer_support import Bench
 from scorer_support import FakeSg
 
+from autoresearch.scorer.locality import FileUnits
+from autoresearch.scorer.locality import Unit
+from autoresearch.scorer.locality import UnitFinder
 from autoresearch.scorer.locality import measure_locality
 from autoresearch.scorer.settings import Locality
 from autoresearch.scorer.state import ExperimentState
@@ -984,3 +988,30 @@ def test_fragments_cached_for_another_parser_are_not_reused(
     )
 
     assert measure_locality(corpus, rule, FUNCTION)["survived"] == 3
+
+
+@pytest.mark.parametrize("level", ["function", "line"])
+def test_finding_the_units_of_many_matches_takes_linear_time(
+    level: str,
+) -> None:
+    """A rule that matches every line of a 20,000-line file stays cheap.
+
+    One match per one-line unit; looking each up by scanning all units
+    would take about 2 * 10^8 comparisons.
+    """
+    count = 20_000
+    kind = "window" if level == "line" else "statement"
+    units = FileUnits(
+        parsed=True,
+        units=tuple(
+            Unit(kind, line, line, line, 0, f"f{line}")
+            for line in range(1, count + 1)
+        ),
+    )
+    finder = UnitFinder(units, Locality(level, 0.95, 0.05, 1))
+    started = time.perf_counter()
+
+    found = [finder.unit_of(("r", line, line)) for line in range(1, count + 1)]
+
+    assert found == list(range(count))
+    assert time.perf_counter() - started < 2.0

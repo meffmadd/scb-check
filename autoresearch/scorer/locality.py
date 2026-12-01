@@ -156,13 +156,15 @@ def measure_locality(
             "pass": False,
         }
     total = sum(len(matches) for matches in whole.values())
-    survived = sum(
-        1
-        for cid, matches in whole.items()
-        for match in matches
-        if (index := locate(units[cid], match, locality)) is not None
-        and match in found[cid][index]
-    )
+    survived = 0
+    for cid, matches in whole.items():
+        finder = UnitFinder(units[cid], locality)
+        survived += sum(
+            1
+            for match in matches
+            if (index := finder.unit_of(match)) is not None
+            and match in found[cid][index]
+        )
     extra = sum(
         len(frozenset().union(*found[cid]) - whole.get(cid, frozenset()))
         for cid in ids
@@ -195,36 +197,52 @@ def _values(
     }
 
 
-def locate(units: FileUnits, match: Match, locality: Locality) -> int | None:
-    """Index of the unit whose fragment must hold `match`, or `None`."""
-    _, first, last = match
-    if locality.level == LINE:
-        if last - first + 1 > locality.max_match_lines:
-            return None
-        return next(
-            (
-                index
-                for index, unit in enumerate(units.units)
-                if (unit.first, unit.last) == (first, last)
+class UnitFinder:
+    """Finds the unit of a match in one content, in time linear in its units.
+
+    At level `line` a match's unit is the window of exactly its lines. At
+    level `function` it is the function unit holding it, else the smallest
+    unit holding it (a statement before a header of the same size); units
+    other than functions never hold a function, so no unit lets a match
+    compare two functions.
+    """
+
+    def __init__(self, units: FileUnits, locality: Locality) -> None:
+        """Index the units of one content."""
+        self.locality = locality
+        self.units = units.units
+        self.windows: dict[tuple[int, int], int] = {}
+        # Every line, with the units covering it (nesting is shallow).
+        self.covering: dict[int, list[int]] = {}
+        for index, unit in enumerate(units.units):
+            if locality.level == LINE:
+                self.windows.setdefault((unit.first, unit.last), index)
+                continue
+            for line in range(unit.first, unit.last + 1):
+                self.covering.setdefault(line, []).append(index)
+
+    def unit_of(self, match: Match) -> int | None:
+        """Index of the unit whose fragment must hold `match`, or `None`."""
+        _, first, last = match
+        if self.locality.level == LINE:
+            if last - first + 1 > self.locality.max_match_lines:
+                return None
+            return self.windows.get((first, last))
+        found = [
+            index
+            for index in self.covering.get(first, ())
+            if last <= self.units[index].last
+        ]
+        if function := [i for i in found if self.units[i].kind == "function"]:
+            return function[0]
+        return min(
+            found,
+            key=lambda i: (
+                self.units[i].last - self.units[i].first,
+                self.units[i].kind == "header",
             ),
-            None,
+            default=None,
         )
-    found = [
-        (index, unit)
-        for index, unit in enumerate(units.units)
-        if unit.first <= first and last <= unit.last
-    ]
-    if function := [item for item in found if item[1].kind == "function"]:
-        return function[0][0]
-    # No other unit holds a function, so no unit lets a match compare two.
-    return min(
-        found,
-        key=lambda item: (
-            item[1].last - item[1].first,
-            item[1].kind == "header",
-        ),
-        default=(None, None),
-    )[0]
 
 
 def usable(data: bytes) -> bool:
