@@ -198,7 +198,9 @@ uv run python -m autoresearch.scorer round CANDIDATES_DIR --state autoresearch/o
 2. `format`: the contract above, fixtures scanned by the scorer's own
    ast-grep call, and an id not used (in any letter case) by a native rule,
    an accepted rule or another new rule of the round. The id names the
-   rule's folder in the state, so nothing else may pass. A format rejection is logged but is not
+   rule's folder in the state, so nothing else may pass. Each candidate
+   folder is checked on its own: of several folders sharing one rule
+   content, only those that pass go on. A format rejection is logged but is not
    an evaluation and not final, because fixtures can be fixed.
 3. Rule contents that flag identical validation lines are merged and share
    one evaluation and verdict. Contents that flag no validation line are

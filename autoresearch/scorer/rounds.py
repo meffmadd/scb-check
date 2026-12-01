@@ -2,8 +2,9 @@
 
 1. A candidate whose rule content the ledger already holds gets its recorded
    verdict; nothing is evaluated again (rejection is final).
-2. Every other candidate passes the `format` gate or is rejected before any
-   scoring. Candidates with the same rule content share one check.
+2. Every other candidate folder passes the `format` gate or is rejected
+   before any scoring. Each folder is checked on its own, because folders
+   with the same rule content can differ in their fixtures.
 3. Well-formed rule contents that flag exactly the same validation lines are
    merged; the shortest rule text (then the lowest digest) represents them.
    Contents that flag no validation line are not merged.
@@ -158,33 +159,40 @@ class _Round:
         fresh: dict[str | None, list[Submission]],
         taken: frozenset[str],
     ) -> list[list[Submission]]:
-        """Reject malformed contents; return the well-formed ones."""
+        """Check every folder; return each content's well-formed folders.
+
+        Folders of one rule content share the rule but not the fixtures, so
+        each folder is checked on its own and only passing folders go on.
+        """
         well_formed = []
         for digest, members in sorted(
             fresh.items(), key=lambda item: str(item[0])
         ):
-            problems = format_problems(
-                members[0],
-                max_rule_lines=self.settings.max_rule_lines,
-                min_positive=self.settings.min_positive,
-                min_negative=self.settings.min_negative,
-                taken_ids=taken,
-            )
-            if not problems:
-                well_formed.append(members)
-                continue
+            passing = []
             for member in members:
+                problems = format_problems(
+                    member,
+                    max_rule_lines=self.settings.max_rule_lines,
+                    min_positive=self.settings.min_positive,
+                    min_negative=self.settings.min_negative,
+                    taken_ids=taken,
+                )
+                if not problems:
+                    passing.append(member)
+                    continue
                 self.verdicts[member.name] = FORMAT
-            self.records.append(
-                {
-                    **self.common,
-                    "kind": "format",
-                    "digest": digest,
-                    "candidates": sorted(m.name for m in members),
-                    "problems": list(problems),
-                    "verdict": FORMAT,
-                }
-            )
+                self.records.append(
+                    {
+                        **self.common,
+                        "kind": "format",
+                        "digest": digest,
+                        "candidates": [member.name],
+                        "problems": list(problems),
+                        "verdict": FORMAT,
+                    }
+                )
+            if passing:
+                well_formed.append(passing)
         return well_formed
 
     def run_gates(

@@ -367,3 +367,18 @@ def test_rules_flagging_no_validation_line_are_evaluated_apart(
 
     assert result["verdicts"] == {"clean": "clean-ratio", "nowhere": "support"}
     assert len(run.records("evaluation")) == 2
+
+
+@pytest.mark.parametrize("broken_name", ["a-broken", "z-broken"])
+def test_each_folder_of_one_rule_content_is_format_checked(
+    run: Run, broken_name: str
+) -> None:
+    """Each folder of one rule content is format checked."""
+    run.add("m-good", "auto-good")
+    run.add(broken_name, "auto-good", negatives=1)
+
+    result = run.round()
+
+    assert result["verdicts"] == {"m-good": ACCEPTED, broken_name: "format"}
+    (record,) = run.records("format")
+    assert record["candidates"] == [broken_name]
