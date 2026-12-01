@@ -28,6 +28,7 @@ from autoresearch.proposers.cli import delete_sandboxes
 from autoresearch.proposers.cli import run_increments
 from autoresearch.proposers.increment import EXIT_CAP
 from autoresearch.proposers.increment import EXIT_LIMIT
+from autoresearch.proposers.increment import EXIT_RUNS_FAILED
 from autoresearch.proposers.increment import CapReachedError
 from autoresearch.proposers.increment import CorruptStateError
 from autoresearch.proposers.increment import LimitReachedError
@@ -1107,3 +1108,63 @@ def test_a_pilot_state_neither_uses_nor_deletes_the_experiments_sandboxes(
     assert len(piloted) == len(experiment) == 3
     assert set(deleted) == piloted
     assert set(world.sandboxes.sandboxes) == experiment
+
+
+def test_an_increment_where_every_run_failed_is_not_saved_and_stops_the_loop(
+    world: World, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An increment where every run failed is not saved and stops the loop."""
+    run_increment(world.increment())
+    before = tree_digest(world.root / "state" / "current")
+
+    def broken(workdir: Path, token: str, emit: Callable[[str], None]) -> int:  # noqa: ARG001
+        emit("Error: invalid API key\n")
+        return 1
+
+    world.sandboxes.proposers = dict.fromkeys(("p1", "p2", "p3"), broken)
+
+    status = run_increments(world.increment, 5, TOKEN)
+
+    assert status == EXIT_RUNS_FAILED == 5
+    assert "all runs failed" in capsys.readouterr().err
+    assert tree_digest(world.root / "state" / "current") == before
+    assert world.evaluator.calls == 1
+
+
+def test_a_failed_run_next_to_working_ones_is_saved(world: World) -> None:
+    """A failed run next to working ones is saved."""
+
+    def broken(workdir: Path, token: str, emit: Callable[[str], None]) -> int:  # noqa: ARG001
+        return 1
+
+    world.sandboxes.proposers = {"p1": broken, "p2": broken}
+
+    result = run_increment(world.increment())
+
+    assert result["runs"] == {"p1": 1, "p2": 1, "p3": 0}
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected"),
+    [
+        (subprocess.TimeoutExpired(["openshell"], 600), 2),
+        (KeyError("unexpected"), 2),
+        (KeyboardInterrupt(), 130),
+    ],
+)
+def test_every_failure_exits_with_its_documented_status(
+    world: World,
+    capsys: pytest.CaptureFixture[str],
+    failure: BaseException,
+    expected: int,
+) -> None:
+    """Every failure exits with its documented status."""
+    world.evaluator.failure = failure
+    world.sandboxes.proposers = {"p1": writes("auto-a")}
+
+    status = run_increments(world.increment, 3, TOKEN)
+
+    assert status == expected
+    assert world.evaluator.calls == 1
+    assert "Traceback" not in capsys.readouterr().err
+    assert SavedState(world.root / "state").current() is None

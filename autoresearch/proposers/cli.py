@@ -9,10 +9,12 @@
 - `check`: create a throwaway sandbox and check it (tools, layout, held-out
   content absent, read-only restoration, preflight, network policy).
 
-Exit status: 0 done, 2 an error (nothing saved), 3 the candidate cap is
-reached, 4 the token came back from a sandbox (nothing from the increment
-kept), 75 a proposer hit the subscription limit (nothing saved; run again
-later).
+Exit status of `increment`: 0 done; 2 any other error (nothing saved);
+3 the candidate cap is reached; 4 the token came back from a sandbox
+(nothing from the increment kept); 5 every run failed without a candidate
+(nothing saved); 75 a proposer hit the subscription limit (nothing saved;
+run again later); 130 interrupted (nothing saved). Each ends a `--count`
+loop.
 """
 
 from __future__ import annotations
@@ -38,8 +40,11 @@ from autoresearch.proposers.image import fetch_docs
 from autoresearch.proposers.increment import BRIEF
 from autoresearch.proposers.increment import DEFAULT_STATE
 from autoresearch.proposers.increment import EXIT_CAP
+from autoresearch.proposers.increment import EXIT_INTERRUPTED
 from autoresearch.proposers.increment import EXIT_LEAK
 from autoresearch.proposers.increment import EXIT_LIMIT
+from autoresearch.proposers.increment import EXIT_RUNS_FAILED
+from autoresearch.proposers.increment import AllRunsFailedError
 from autoresearch.proposers.increment import CapReachedError
 from autoresearch.proposers.increment import Increment
 from autoresearch.proposers.increment import LimitReachedError
@@ -146,8 +151,10 @@ def increment(  # noqa: PLR0913 - CLI options
         make = _increment_factory(
             state, DataLayout(data), settings, splits, proposers, token, cap
         )
-    except (OSError, ValueError, RuntimeError) as exc:
-        typer.echo(f"error: {redact.text(str(exc))}", err=True)
+    except Exception as exc:
+        typer.echo(
+            f"error: {type(exc).__name__}: {redact.text(str(exc))}", err=True
+        )
         raise typer.Exit(code=2) from exc
     raise typer.Exit(code=run_increments(make, count, token))
 
@@ -155,28 +162,40 @@ def increment(  # noqa: PLR0913 - CLI options
 def run_increments(
     make: Callable[[], Increment], count: int, token: str
 ) -> int:
-    """Run up to `count` increments; return the exit status (see module doc)."""
+    """Run up to `count` increments; return the exit status (see module doc).
+
+    Every failure ends the loop with its status and a message without the
+    token; the saved state is unchanged by a failed increment.
+    """
     redact = TokenGuard(token)
     for _ in range(count):
         try:
             summary = run_increment(make())
-        except LimitReachedError as exc:
-            typer.echo(f"subscription limit: {redact.text(str(exc))}", err=True)
-            return EXIT_LIMIT
-        except CapReachedError as exc:
-            typer.echo(f"cap reached: {exc}", err=True)
-            return EXIT_CAP
-        except TokenLeakError as exc:
-            typer.echo(f"token leak: {exc}", err=True)
-            return EXIT_LEAK
-        except (OSError, ValueError, RuntimeError) as exc:
+        except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - each gets a status
+            status, label = next(
+                (status, label)
+                for kind, status, label in _STATUSES
+                if isinstance(exc, kind)
+            )
             typer.echo(
-                f"error: {redact.text(str(exc))}; the saved state is unchanged",
+                f"{label}: {type(exc).__name__}: {redact.text(str(exc))}; "
+                "the saved state is unchanged",
                 err=True,
             )
-            return 2
+            return status
         typer.echo(redact.text(json.dumps(summary, default=str)))
     return 0
+
+
+# The first matching entry decides an exception's exit status.
+_STATUSES: tuple[tuple[type[BaseException], int, str], ...] = (
+    (LimitReachedError, EXIT_LIMIT, "subscription limit"),
+    (CapReachedError, EXIT_CAP, "cap reached"),
+    (TokenLeakError, EXIT_LEAK, "token leak"),
+    (AllRunsFailedError, EXIT_RUNS_FAILED, "all runs failed"),
+    (KeyboardInterrupt, EXIT_INTERRUPTED, "interrupted"),
+    (Exception, 2, "error"),
+)
 
 
 def _increment_factory(  # noqa: PLR0913 - the inputs of an increment

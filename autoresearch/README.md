@@ -351,7 +351,10 @@ and 4 use the subscription token; step 7 revokes it.
    means a proposer hit the subscription limit: the increment was discarded
    and the same command can be run again later. Exit status 4 means the
    token came back from a sandbox: the increment was discarded; read
-   [The token](#the-token) before running again. Repeat until the budget or
+   [The token](#the-token) before running again. Exit status 5 means every
+   run failed without a candidate (often a bad or expired token): read the
+   transcripts under `autoresearch/out/proposers/attempts/`. Any other
+   failure exits 2; see [Run increments](#run-increments). Repeat until the budget or
    the cap is used up.
 
    ```bash
@@ -485,10 +488,14 @@ an acceptance, each run's exit status and each candidate's verdict.
 `--count N` runs up to N increments and stops at the first failure. `--cap N`
 refuses to start an increment once N candidates were evaluated.
 
-Exit status: 0 done; 2 an error, with the saved state unchanged; 3 the cap
-is reached; 4 the token came back from a sandbox, the increment and its
-transcripts were discarded; 75 a proposer hit the subscription limit, the
-increment was discarded, and the command can simply be run again later.
+Exit status: 0 done; 2 any other error (including a timeout of the
+`openshell` command), with the saved state unchanged; 3 the cap is reached;
+4 the token came back from a sandbox, the increment and its transcripts
+were discarded; 5 every run failed and none left a candidate (a bad or
+expired token, a broken image), nothing was saved; 75 a proposer hit the
+subscription limit, the increment was discarded, and the command can simply
+be run again later; 130 interrupted, nothing saved. Each of them ends a
+`--count` loop. An increment in which only some runs failed is saved.
 
 The default state is `autoresearch/out/proposers`:
 

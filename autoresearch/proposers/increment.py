@@ -77,6 +77,8 @@ DEFAULT_STATE = Path("autoresearch/out/proposers")
 BRIEF = Path(__file__).resolve().parent / "brief.md"
 EXIT_CAP = 3
 EXIT_LEAK = 4
+EXIT_RUNS_FAILED = 5
+EXIT_INTERRUPTED = 130
 EXIT_LIMIT = 75
 _LIMIT = re.compile(
     r"(usage|rate|session|weekly|5-hour|five-hour) limit|hit your limit"
@@ -125,6 +127,10 @@ PREPARE = ("preflight", "--prepare")
 
 class LimitReachedError(RuntimeError):
     """A proposer run hit the subscription limit; the increment was discarded."""
+
+
+class AllRunsFailedError(RuntimeError):
+    """Every run failed and none left a candidate; nothing was saved."""
 
 
 class WebAccessError(RuntimeError):
@@ -265,6 +271,18 @@ class _Steps:
             }
             candidates = root / "candidates"
             taken = self.collect(downloads, candidates)
+            if not taken and all(
+                run.status != 0 or not run.stopped for run in runs.values()
+            ):
+                # A bad or expired token, or a broken image, fails every run
+                # at once: committing that as a dry increment would let a
+                # --count loop burn through increments.
+                raise AllRunsFailedError(
+                    "every proposer run failed ("
+                    + ", ".join(f"{p}: {r.status}" for p, r in runs.items())
+                    + ") and none left a candidate; nothing was saved. See "
+                    f"the transcripts in {self.attempt}"
+                )
             self.increment.log(
                 f"increment {self.number}: evaluating {len(taken)} candidate(s)"
             )
