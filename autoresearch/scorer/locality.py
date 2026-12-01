@@ -81,7 +81,7 @@ from autoresearch.scorer.store import write_json
 FUNCTION = "function"
 LINE = "line"
 # Bump when the fragments of a level change, so cached ones are not reused.
-FRAGMENT_FORMAT = 3
+FRAGMENT_FORMAT = 4
 _PARSER = Parser(Language(tree_sitter_python.language()))
 _FUNCTION = "function_definition"
 _CLASS = "class_definition"
@@ -98,7 +98,9 @@ class Unit:
     `kind` is `function`, `statement`, `header` or `window`. `first` and
     `last` bound the unit's own lines; `anchor` is the line of the `class`
     keyword of a class header (else `first`); a fragment line plus `offset`
-    is the file line; `fragment` names the fragment's bytes.
+    is the file line; `fragment` names the fragment's bytes. `cuts` are
+    the (line, column) points where the node the gate cut down to this
+    header starts: a class, its decorated definition, or a block statement.
     """
 
     kind: str
@@ -107,6 +109,7 @@ class Unit:
     anchor: int
     offset: int
     fragment: str
+    cuts: tuple[tuple[int, int], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -258,7 +261,16 @@ class _Units:
         )
         digest = _digest(fragment)
         self.fragments[digest] = fragment
-        self.units.append(Unit(kind, first, last, anchor or first, 0, digest))
+        anchor = anchor or first
+        cuts = (
+            tuple(
+                (row, _indent(self.lines[row - 1]))
+                for row in sorted({first, anchor})
+            )
+            if kind == "header"
+            else ()
+        )
+        self.units.append(Unit(kind, first, last, anchor, 0, digest, cuts))
 
     def visit(self, children: list[Node], headers: frozenset[int]) -> None:
         """Statements of the module, a class body or a block."""
@@ -333,7 +345,18 @@ def content_units(corpus: Corpus, cid: str, locality: Locality) -> FileUnits:
         data = json.loads(index.read_text("utf-8"))
         cached = FileUnits(
             parsed=data["parsed"],
-            units=tuple(Unit(*row) for row in data["units"]),
+            units=tuple(
+                Unit(
+                    kind=row[0],
+                    first=row[1],
+                    last=row[2],
+                    anchor=row[3],
+                    offset=row[4],
+                    fragment=row[5],
+                    cuts=tuple((line, column) for line, column in row[6]),
+                )
+                for row in data["units"]
+            ),
         )
         # ast-grep skips a missing file silently, which would read as a
         # fragment without matches: rebuild instead.
@@ -356,7 +379,15 @@ def content_units(corpus: Corpus, cid: str, locality: Locality) -> FileUnits:
         {
             "parsed": units.parsed,
             "units": [
-                [u.kind, u.first, u.last, u.anchor, u.offset, u.fragment]
+                [
+                    u.kind,
+                    u.first,
+                    u.last,
+                    u.anchor,
+                    u.offset,
+                    u.fragment,
+                    [list(cut) for cut in u.cuts],
+                ]
                 for u in units.units
             ],
         },
@@ -398,25 +429,38 @@ def _fragment_matches(
     digests = sorted(
         {unit.fragment for item in units.values() for unit in item.units}
     )
-    by_fragment: dict[str, set[Match]] = {}
+    by_fragment: dict[str, set[tuple[str, int, int, int]]] = {}
     if digests:
         paths = tuple(_fragment_path(cache, d) for d in digests)
         for hit in scan(text, paths, corpus.store.canary_dir):
             by_fragment.setdefault(hit.file.stem, set()).add(
-                (hit.rule_id, hit.line, hit.end_line)
+                (hit.rule_id, hit.line, hit.end_line, hit.col)
             )
     return {
         cid: [
             frozenset(
                 (rule, line + unit.offset, end + unit.offset)
-                for rule, line, end in by_fragment.get(unit.fragment, ())
+                for rule, line, end, column in by_fragment.get(
+                    unit.fragment, ()
+                )
                 if unit.first <= line + unit.offset
                 and end + unit.offset <= unit.last
+                and not _is_cut(unit, line + unit.offset, column, end)
             )
             for unit in item.units
         ]
         for cid, item in units.items()
     }
+
+
+def _is_cut(unit: Unit, line: int, column: int, end: int) -> bool:
+    """Whether a header fragment's match is the node the gate cut down.
+
+    A class cut to its header has no body, so a rule on the class node
+    ("an exception class without methods") matches every header; such a
+    match is the gate's own artefact, not context the rule reads.
+    """
+    return end + unit.offset == unit.last and (line, column) in unit.cuts
 
 
 def _outermost_functions(root: Node) -> Iterator[Node]:
@@ -477,6 +521,10 @@ def _enclosing_headers(node: Node) -> frozenset[int]:
             rows |= _header_rows(_wrapper(parent), parent)
         parent = parent.parent
     return rows
+
+
+def _indent(line: bytes) -> int:
+    return len(line) - len(line.lstrip(b" \t\f"))
 
 
 def _dedent(lines: list[bytes]) -> bytes:

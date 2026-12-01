@@ -713,3 +713,149 @@ if sys.version_info >= (3, 8):
     result = _measure(store_of, tmp_path, BIG_CLASS_NAME, FUNCTION, app=code)
 
     assert (result["matches"], result["survived"]) == (1, 0)
+
+
+OBJECT_BASE_NODE = """
+id: auto-object-base
+language: python
+severity: info
+message: A class that inherits from object.
+rule:
+  kind: class_definition
+  has: {field: superclasses, regex: "^\\\\(object\\\\)$"}
+"""
+
+OBJECT_BASE_ARGS = """
+id: auto-object-args
+language: python
+severity: info
+message: A class that inherits from object.
+rule:
+  kind: argument_list
+  regex: "^\\\\(object\\\\)$"
+  inside: {kind: class_definition, field: superclasses}
+"""
+
+EMPTY_EXCEPTION = """
+id: auto-empty-exception
+language: python
+severity: info
+message: An exception class without a method.
+rule:
+  kind: class_definition
+  all:
+    - has: {kind: argument_list, regex: "(Error|Exception|Warning)"}
+    - not: {has: {kind: function_definition, stopBy: end}}
+"""
+
+NAME_OF_CLASS_WITHOUT_METHODS = """
+id: auto-name-of-plain-class
+language: python
+severity: info
+message: The name of a class without a method.
+rule:
+  kind: identifier
+  inside:
+    field: name
+    kind: class_definition
+    not: {has: {kind: function_definition, stopBy: end}}
+"""
+
+PLAIN_CLASSES = """class A(object):
+    x = 1
+
+
+class C(object): pass
+"""
+
+EXCEPTIONS = '''class AError(Exception):
+    pass
+
+
+class BError(Exception):
+    """Doc."""
+
+
+class CError(Exception):
+    def __init__(self):
+        super().__init__("c")
+
+
+class Store:
+    def get(self):
+        return 1
+
+
+class Plain:
+    x = 1
+'''
+
+
+@pytest.mark.parametrize(
+    ("rule", "code", "expected"),
+    [
+        (OBJECT_BASE_NODE, PLAIN_CLASSES, (2, 2, 0, True)),
+        (OBJECT_BASE_ARGS, PLAIN_CLASSES, (2, 2, 0, True)),
+        (
+            OBJECT_BASE_ARGS,
+            PLAIN_CLASSES
+            + "\n\nclass B(object):\n    def m(self):\n        return 1\n",
+            (3, 3, 0, True),
+        ),
+        (EMPTY_EXCEPTION, EXCEPTIONS, (2, 2, 0, True)),
+    ],
+    ids=[
+        "class-node",
+        "header-parts",
+        "header-parts-with-methods",
+        "empty-exc",
+    ],
+)
+def test_a_class_cut_to_its_header_counts_nothing_against_a_class_rule(
+    store_of: Callable[..., Corpus],
+    tmp_path: Path,
+    rule: str,
+    code: str,
+    expected: tuple[int, int, int, bool],
+) -> None:
+    """The body-less class the gate makes from a header is not an extra match."""
+    result = _measure(store_of, tmp_path, rule, FUNCTION, app=code)
+
+    assert (
+        result["matches"],
+        result["survived"],
+        result["extra"],
+        result["pass"],
+    ) == expected
+
+
+def test_a_class_node_rule_on_a_class_with_methods_fails(
+    store_of: Callable[..., Corpus], tmp_path: Path
+) -> None:
+    """Matching the class node of a class with methods has no unit: match its header's parts."""
+    code = (
+        PLAIN_CLASSES
+        + "\n\nclass B(object):\n    def m(self):\n        return 1\n"
+    )
+
+    result = _measure(store_of, tmp_path, OBJECT_BASE_NODE, FUNCTION, app=code)
+
+    assert (result["matches"], result["survived"]) == (3, 2)
+    assert result["pass"] is False
+
+
+def test_a_negation_on_the_class_body_from_its_header_still_fails(
+    store_of: Callable[..., Corpus], tmp_path: Path
+) -> None:
+    """Every cut header lacks methods, so the name matches there are extra."""
+    result = _measure(
+        store_of,
+        tmp_path,
+        NAME_OF_CLASS_WITHOUT_METHODS,
+        FUNCTION,
+        app=EXCEPTIONS,
+    )
+
+    assert result["matches"] == 3
+    assert result["extra"] == 2
+    assert result["pass"] is False
