@@ -201,7 +201,8 @@ uv run python -m autoresearch.scorer round CANDIDATES_DIR --state autoresearch/o
    rule's folder in the state, so nothing else may pass. A format rejection is logged but is not
    an evaluation and not final, because fixtures can be fixed.
 3. Rule contents that flag identical validation lines are merged and share
-   one evaluation and verdict.
+   one evaluation and verdict. Contents that flag no validation line are
+   never merged.
 4. Groups run best-first by their own mean τ over the validation series
    where they fire, through the gates below; the first failure is the
    verdict.

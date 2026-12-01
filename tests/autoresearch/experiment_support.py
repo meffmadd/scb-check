@@ -9,7 +9,8 @@ count.
 
 Validation: problems v1 to v4 in manifest `glm`, v1 also in `ds` (five
 series). Test: t1 to t3. Train: mvvault. Gate clean projects: `big` (400
-lines, no hits) and `small` (10 lines, half flagged by `auto-common`).
+lines, no hits) and `small` (10 lines, half flagged by `auto-common`, one
+by `auto-clean-only`, which flags nothing on validation).
 """
 
 from __future__ import annotations
@@ -236,8 +237,9 @@ def build_experiment(
         "big": "".join(f"c{i} = {i}\n" for i in range(400)),
         "small": "".join(
             f"s{i} = {i}" + ("  # hit:auto-common\n" if i < 5 else "\n")
-            for i in range(10)
-        ),
+            for i in range(9)
+        )
+        + "s9 = 9  # hit:auto-clean-only\n",
         "fin": final_clean or "".join(f"f{i} = {i}\n" for i in range(50)),
     }
     for name, text in clean_texts.items():

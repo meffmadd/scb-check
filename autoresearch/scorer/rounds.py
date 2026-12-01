@@ -6,6 +6,7 @@
    scoring. Candidates with the same rule content share one check.
 3. Well-formed rule contents that flag exactly the same validation lines are
    merged; the shortest rule text (then the lowest digest) represents them.
+   Contents that flag no validation line are not merged.
 4. Merged groups are ordered by their own mean τ over the validation series
    where they fire, highest first (ties by digest), and run through the
    scored gates in that order, so `novelty` sees rules accepted earlier in
@@ -292,21 +293,26 @@ def _taken_ids(
     )
 
 
+type _MergeKey = frozenset[tuple[str, int]] | str
+
+
 def _merge(
     well_formed: list[list[Submission]],
     validation: Corpus,
     settings: Settings,
 ) -> list[_Group]:
-    """Group rule contents by identical validation lines."""
-    by_lines: defaultdict[frozenset[tuple[str, int]], list[Submission]] = (
-        defaultdict(list)
-    )
-    lines_of: dict[frozenset[tuple[str, int]], dict[str, frozenset[int]]] = {}
+    """Group rule contents by identical validation lines.
+
+    Contents that flag no validation line are never merged: nothing ties
+    them together, and their clean hits differ.
+    """
+    by_lines: defaultdict[_MergeKey, list[Submission]] = defaultdict(list)
+    lines_of: dict[_MergeKey, dict[str, frozenset[int]]] = {}
     for members in well_formed:
         lines = rule_lines(validation, members[0].rule_file)
-        key = frozenset(
+        key: _MergeKey = frozenset(
             (cid, line) for cid, found in lines.items() for line in found
-        )
+        ) or str(members[0].digest)
         by_lines[key].extend(members)
         lines_of[key] = lines
     groups = []

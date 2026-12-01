@@ -354,3 +354,16 @@ def test_a_round_interrupted_after_its_commit_is_completed_by_the_next(
         "auto-good",
         "auto-other",
     ]
+
+
+def test_rules_flagging_no_validation_line_are_evaluated_apart(
+    run: Run,
+) -> None:
+    """Rules flagging no validation line are evaluated apart."""
+    run.add("nowhere", "auto-nowhere")
+    run.add("clean", "auto-clean-only")
+
+    result = run.round()
+
+    assert result["verdicts"] == {"clean": "clean-ratio", "nowhere": "support"}
+    assert len(run.records("evaluation")) == 2
