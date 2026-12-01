@@ -81,7 +81,31 @@ def is_safe_rule_id(rule_id: str) -> bool:
     return RULE_ID_PATTERN.fullmatch(rule_id) is not None
 
 
-def format_problems(  # noqa: C901, PLR0912 - one flat list of checks
+@dataclass(frozen=True, slots=True)
+class FormatCheck:
+    """The `format` gate's result for one candidate folder.
+
+    `rule_problems` lie in the rule file alone, so they hold for its content
+    wherever it is submitted: a rejection for them is final. The other
+    problems lie in the folder's fixtures or in the id's collision with
+    another rule, and a resubmission may fix them.
+    """
+
+    rule_problems: tuple[str, ...]
+    other_problems: tuple[str, ...]
+
+    @property
+    def problems(self) -> tuple[str, ...]:
+        """Every problem; empty when the candidate passes."""
+        return (*self.rule_problems, *self.other_problems)
+
+    @property
+    def final(self) -> bool:
+        """Whether the rejection holds for the rule content for good."""
+        return bool(self.rule_problems)
+
+
+def format_problems(
     submission: Submission,
     *,
     max_rule_lines: int,
@@ -89,19 +113,64 @@ def format_problems(  # noqa: C901, PLR0912 - one flat list of checks
     min_negative: int,
     taken_ids: Collection[str] = (),
 ) -> tuple[str, ...]:
-    """Everything wrong with a candidate's format; empty when it passes.
+    """Everything wrong with a candidate's format; empty when it passes."""
+    return check_format(
+        submission,
+        max_rule_lines=max_rule_lines,
+        min_positive=min_positive,
+        min_negative=min_negative,
+        taken_ids=taken_ids,
+    ).problems
+
+
+def check_format(
+    submission: Submission,
+    *,
+    max_rule_lines: int,
+    min_positive: int,
+    min_negative: int,
+    taken_ids: Collection[str] = (),
+) -> FormatCheck:
+    """The `format` gate for one candidate folder.
 
     `taken_ids` are rule ids the candidate may not use: native rules,
     accepted auto rules, and ids that other new contents of the round share.
-    Ids are compared without regard to case.
+    Ids are compared without regard to case. The fixtures are scanned only
+    when everything else passes.
     """
     if submission.text is None:
-        return (f"missing or unreadable {RULE_FILE}",)
+        # No content to be final about.
+        return FormatCheck((), (f"missing or unreadable {RULE_FILE}",))
+    rule = _rule_problems(submission.text, max_rule_lines)
+    if rule:
+        return FormatCheck(rule, ())
+    rule_id = str(submission.rule_id)
+    other = []
+    if rule_id.lower() in {taken.lower() for taken in taken_ids}:
+        other.append(f"rule id {rule_id!r} is already used")
+    positives = _fixtures(submission.folder / POSITIVE)
+    negatives = _fixtures(submission.folder / NEGATIVE)
+    if len(positives) < min_positive:
+        other.append(f"needs at least {min_positive} positive .py files")
+    if len(negatives) < min_negative:
+        other.append(f"needs at least {min_negative} negative .py files")
+    if other:
+        return FormatCheck((), tuple(other))
+    try:
+        return FormatCheck(
+            (), _fixture_problems(submission.text, positives, negatives)
+        )
+    except AstGrepUnavailableError:
+        return FormatCheck(("ast-grep rejected the rule",), ())
+
+
+def _rule_problems(text: str, max_rule_lines: int) -> tuple[str, ...]:
+    """Problems of the rule file itself."""
     problems = []
-    if len(submission.text.splitlines()) > max_rule_lines:
+    if len(text.splitlines()) > max_rule_lines:
         problems.append(f"{RULE_FILE} is longer than {max_rule_lines} lines")
     try:
-        documents = rule_documents(submission.text)
+        documents = rule_documents(text)
     except ValueError as exc:
         return (*problems, f"{RULE_FILE}: {exc}")
     if len(documents) != 1:
@@ -115,8 +184,6 @@ def format_problems(  # noqa: C901, PLR0912 - one flat list of checks
             f"rule id must be {AUTO_PREFIX!r} followed by lowercase letters "
             "and digits in hyphen-separated words"
         )
-    elif rule_id.lower() in {taken.lower() for taken in taken_ids}:
-        problems.append(f"rule id {rule_id!r} is already used")
     if str(rule.get("language", "")).lower() not in _LANGUAGES:
         problems.append("language must be python")
     message = rule.get("message")
@@ -128,15 +195,7 @@ def format_problems(  # noqa: C901, PLR0912 - one flat list of checks
         problems.append("missing 'rule'")
     if "severity" in rule and rule["severity"] not in _SEVERITIES:
         problems.append(f"severity must be one of {sorted(_SEVERITIES)!r}")
-    positives = _fixtures(submission.folder / POSITIVE)
-    negatives = _fixtures(submission.folder / NEGATIVE)
-    if len(positives) < min_positive:
-        problems.append(f"needs at least {min_positive} positive .py files")
-    if len(negatives) < min_negative:
-        problems.append(f"needs at least {min_negative} negative .py files")
-    if problems:
-        return tuple(problems)
-    return _fixture_problems(submission.text, positives, negatives)
+    return tuple(problems)
 
 
 def _fixtures(directory: Path) -> tuple[Path, ...]:
@@ -153,10 +212,7 @@ def _fixture_problems(
     text: str, positives: tuple[Path, ...], negatives: tuple[Path, ...]
 ) -> tuple[str, ...]:
     with TemporaryDirectory(prefix="autoresearch-fixtures-") as work:
-        try:
-            hits = scan(text, (*positives, *negatives), Path(work))
-        except AstGrepUnavailableError:
-            return ("ast-grep rejected the rule",)
+        hits = scan(text, (*positives, *negatives), Path(work))
     matched = {hit.file.resolve() for hit in hits}
     problems = [
         f"positive fixture {path.name} has no match"

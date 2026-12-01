@@ -194,14 +194,22 @@ uv run python -m autoresearch.scorer round CANDIDATES_DIR --state autoresearch/o
 ```
 
 1. A rule content (SHA-256 of `rule.yaml`) already in the ledger gets its
-   recorded verdict and no new evaluation. Rejection is final.
+   recorded verdict and no new evaluation. Rejection is final (for
+   `format`, see below).
 2. `format`: the contract above, fixtures scanned by the scorer's own
    ast-grep call, and an id not used (in any letter case) by a native rule,
    an accepted rule or another new rule of the round. The id names the
    rule's folder in the state, so nothing else may pass. Each candidate
    folder is checked on its own: of several folders sharing one rule
-   content, only those that pass go on. A format rejection is logged but is not
-   an evaluation and not final, because fixtures can be fixed.
+   content, only those that pass go on. A format rejection is final for
+   the rule content when the rule file itself is at fault (YAML, length,
+   id pattern, language, message, severity, globs, or ast-grep rejecting
+   the rule): resubmitting that content returns `format` from the ledger.
+   A rejection for the fixtures, or for an id that another rule uses, is
+   not final, because a resubmission can fix the folder without changing
+   the rule; making it final would make the verdict depend on when or
+   beside what the rule was submitted. No format rejection counts as an
+   evaluation.
 3. Rule contents that flag identical validation lines are merged and share
    one evaluation and verdict. Contents that flag no validation line are
    never merged.
@@ -226,7 +234,7 @@ The round writes:
   the gate name, nothing else;
 - `state/rules/<rule id>/`: accepted rules with their fixtures;
 - `state/ledger.jsonl` (never shown to proposers): one `format` record per
-  format rejection, one `evaluation` record per evaluated group with every
+  rejected folder (with `final`), one `evaluation` record per evaluated group with every
   gate's measured values, the verdict, the config digest and the seed, and
   one `round` record. The command prints the total of distinct rule
   contents evaluated, for a caller's budget.

@@ -2,9 +2,11 @@
 
 One JSON object per line. Record kinds:
 
-- `format`: a candidate rejected by the format gate, before any scoring. It
-  is not an evaluation: it consumes no validation query and is not final,
-  because fixtures can be fixed without changing the rule.
+- `format`: a candidate folder rejected by the format gate, before any
+  scoring. It is not an evaluation and consumes no validation query. It is
+  final for the rule content (`final: true`) when the rule file itself is at
+  fault; a rejection for fixtures or for an id another rule uses is not,
+  because those can be fixed without changing the rule.
 - `evaluation`: one scored rule content (merged candidates share it), with
   every gate's measured values and the verdict. Its digests are answered
   from the ledger forever after.
@@ -102,6 +104,15 @@ class Ledger:
             if record["kind"] == "evaluation"
             for digest in record["digests"]
         }
+
+    def answers(self) -> dict[str, str]:
+        """Final verdict per rule content digest: evaluations and final formats."""
+        answers = {
+            record["digest"]: record["verdict"]
+            for record in self.records()
+            if record["kind"] == "format" and record.get("final")
+        }
+        return {**answers, **self.verdicts()}
 
     def accepted(self) -> dict[str, str]:
         """Rule id per accepted rule content digest (the representative's)."""

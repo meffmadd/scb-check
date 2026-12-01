@@ -382,3 +382,53 @@ def test_each_folder_of_one_rule_content_is_format_checked(
     assert result["verdicts"] == {"m-good": ACCEPTED, broken_name: "format"}
     (record,) = run.records("format")
     assert record["candidates"] == [broken_name]
+
+
+def test_a_format_rejection_of_the_rule_file_is_final(run: Run) -> None:
+    """A format rejection of the rule file is final."""
+    run.add("loud", "auto-good", extra="severity: error\n")
+    run.round()
+    shutil.rmtree(run.candidates)
+    run.add("loud-again", "auto-good", extra="severity: error\n")
+
+    result = run.round()
+
+    assert result["verdicts"] == {"loud-again": "format"}
+    assert result["answered_from_ledger"] == ["loud-again"]
+    assert result["evaluated_total"] == 0
+    (record,) = run.records("format")
+    assert record["final"] is True
+
+
+@pytest.mark.parametrize(
+    "first",
+    [
+        {"negatives": 1},
+        {"positive_text": "x = 1\n"},
+    ],
+)
+def test_a_format_rejection_of_the_fixtures_is_not_final(
+    run: Run, first: dict[str, object]
+) -> None:
+    """A format rejection of the fixtures is not final."""
+    run.add("draft", "auto-good", **first)
+    run.round()
+    shutil.rmtree(run.candidates)
+    run.add("fixed", "auto-good")
+
+    result = run.round()
+
+    assert result["verdicts"] == {"fixed": ACCEPTED}
+    assert result["answered_from_ledger"] == []
+    assert run.records("format")[0]["final"] is False
+
+
+def test_a_format_rejection_for_a_shared_id_is_not_final(run: Run) -> None:
+    """A format rejection for a shared id is not final."""
+    run.add("one", "auto-good")
+    run.add("two", "auto-good", extra="note: a different rule text\n")
+    run.round()
+    shutil.rmtree(run.candidates)
+    run.add("one", "auto-good")
+
+    assert run.round()["verdicts"] == {"one": ACCEPTED}

@@ -1,7 +1,8 @@
 """One evaluation round over a folder of candidate folders.
 
 1. A candidate whose rule content the ledger already holds gets its recorded
-   verdict; nothing is evaluated again (rejection is final).
+   verdict; nothing is evaluated again (rejection is final). A `format`
+   rejection is final only when the rule file itself is at fault.
 2. Every other candidate folder passes the `format` gate or is rejected
    before any scoring. Each folder is checked on its own, because folders
    with the same rule content can differ in their fixtures.
@@ -51,7 +52,7 @@ from autoresearch.scorer.state import ExperimentState
 from autoresearch.scorer.store import Corpus
 from autoresearch.scorer.store import store_spent
 from autoresearch.scorer.submissions import Submission
-from autoresearch.scorer.submissions import format_problems
+from autoresearch.scorer.submissions import check_format
 from autoresearch.scorer.submissions import read_submission
 
 
@@ -144,7 +145,7 @@ class _Round:
         self, submissions: list[Submission]
     ) -> dict[str | None, list[Submission]]:
         """Answer rule contents in the ledger; group the rest by content."""
-        recorded = self.state.ledger.verdicts()
+        recorded = self.state.ledger.answers()
         fresh: defaultdict[str | None, list[Submission]] = defaultdict(list)
         for submission in submissions:
             if submission.digest in recorded:
@@ -170,14 +171,14 @@ class _Round:
         ):
             passing = []
             for member in members:
-                problems = format_problems(
+                check = check_format(
                     member,
                     max_rule_lines=self.settings.max_rule_lines,
                     min_positive=self.settings.min_positive,
                     min_negative=self.settings.min_negative,
                     taken_ids=taken,
                 )
-                if not problems:
+                if not check.problems:
                     passing.append(member)
                     continue
                 self.verdicts[member.name] = FORMAT
@@ -187,7 +188,8 @@ class _Round:
                         "kind": "format",
                         "digest": digest,
                         "candidates": [member.name],
-                        "problems": list(problems),
+                        "problems": list(check.problems),
+                        "final": check.final,
                         "verdict": FORMAT,
                     }
                 )
