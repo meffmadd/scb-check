@@ -30,9 +30,12 @@ type LineSink = Callable[[str], None]
 _GRACE_SECONDS = 120
 
 
+TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN"  # noqa: S105 - the variable's name
+
+
 def host_environment() -> dict[str, str]:
-    """The environment for host child processes: this process's own."""
-    return dict(os.environ)
+    """The environment for host child processes: this one's, without the token."""
+    return {key: value for key, value in os.environ.items() if key != TOKEN_ENV}
 
 
 class SandboxError(RuntimeError):
@@ -99,6 +102,7 @@ class OpenShell:
     ) -> subprocess.CompletedProcess[str]:
         result = subprocess.run(  # noqa: S603 - fixed executable, no shell
             [self.executable, *args],
+            env=host_environment(),
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -178,6 +182,7 @@ class OpenShell:
         ]
         process = subprocess.Popen(  # noqa: S603 - fixed executable, no shell
             command,
+            env=host_environment(),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -250,6 +255,7 @@ class OpenShell:
     def image_id(self) -> str:  # noqa: D102 - see Backend
         result = subprocess.run(  # noqa: S603 - fixed executable, no shell
             ["docker", "image", "inspect", "--format", "{{.Id}}", self.image],  # noqa: S607 - docker from PATH
+            env=host_environment(),
             capture_output=True,
             text=True,
             check=False,

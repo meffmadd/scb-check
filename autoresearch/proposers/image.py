@@ -30,6 +30,7 @@ import urllib.request
 from pathlib import Path
 from pathlib import PurePosixPath
 
+from autoresearch.proposers.sandbox import host_environment
 from autoresearch.proposers.settings import ProposerSettings
 from autoresearch.scorer.roles import DataLayout
 from autoresearch.scorer.store import Store
@@ -128,6 +129,7 @@ def build_context(
             settings.scb_check_commit,
         ],
         check=True,
+        env=host_environment(),
     )
     code = target / "autoresearch"
     for item in IMAGE_MODULES:
@@ -154,4 +156,6 @@ def build_image(context: Path, settings: ProposerSettings) -> None:
     command = ["docker", "build", "-t", settings.image_tag]
     for key, value in arguments.items():
         command += ["--build-arg", f"{key}={value}"]
-    subprocess.run([*command, str(context)], check=True)  # noqa: S603 - fixed executable, no shell
+    subprocess.run(  # noqa: S603 - fixed executable, no shell
+        [*command, str(context)], check=True, env=host_environment()
+    )

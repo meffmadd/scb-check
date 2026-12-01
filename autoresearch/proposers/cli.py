@@ -8,7 +8,8 @@
   content absent, read-only restoration, preflight, network policy).
 
 Exit status: 0 done, 2 an error (nothing saved), 3 the candidate cap is
-reached, 75 a proposer hit the subscription limit (nothing saved; run again
+reached, 4 the token came back from a sandbox (nothing from the increment
+kept), 75 a proposer hit the subscription limit (nothing saved; run again
 later).
 """
 
@@ -35,18 +36,21 @@ from autoresearch.proposers.image import fetch_docs
 from autoresearch.proposers.increment import BRIEF
 from autoresearch.proposers.increment import DEFAULT_STATE
 from autoresearch.proposers.increment import EXIT_CAP
+from autoresearch.proposers.increment import EXIT_LEAK
 from autoresearch.proposers.increment import EXIT_LIMIT
 from autoresearch.proposers.increment import CapReachedError
 from autoresearch.proposers.increment import Increment
 from autoresearch.proposers.increment import LimitReachedError
-from autoresearch.proposers.increment import Redactor
 from autoresearch.proposers.increment import RoundOutcome
 from autoresearch.proposers.increment import SavedState
 from autoresearch.proposers.increment import run_increment
+from autoresearch.proposers.sandbox import TOKEN_ENV
 from autoresearch.proposers.sandbox import OpenShell
 from autoresearch.proposers.settings import DEFAULT_PROPOSERS_CONFIG
 from autoresearch.proposers.settings import ProposerSettings
 from autoresearch.proposers.settings import load_proposer_settings
+from autoresearch.proposers.tokenguard import TokenGuard
+from autoresearch.proposers.tokenguard import TokenLeakError
 from autoresearch.proposers.uploads import held_out_digests
 from autoresearch.proposers.uploads import visible_sources
 from autoresearch.scorer.roles import DEFAULT_DATA
@@ -58,8 +62,6 @@ from autoresearch.scorer.settings import load_settings
 from autoresearch.scorer.splits import DEFAULT_SPLIT_FILE
 from autoresearch.scorer.state import ExperimentState
 from scb_check.logging import configure_logging
-
-TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN"  # noqa: S105 - the variable name
 
 app = typer.Typer(
     add_completion=False,
@@ -127,14 +129,16 @@ def increment(  # noqa: PLR0913 - CLI options
 ) -> None:
     """Run increments from the saved state: sync, propose, evaluate, save."""
     configure_logging(0)
-    token = os.environ.get(TOKEN_ENV, "")
+    # Taken out of this process's environment at once, so that no child
+    # process (openshell, docker, git, ast-grep) inherits it.
+    token = os.environ.pop(TOKEN_ENV, "")
     if not token:
         typer.echo(
             f"error: set {TOKEN_ENV} (created with `claude setup-token`)",
             err=True,
         )
         raise typer.Exit(code=2)
-    redact = Redactor(token)
+    redact = TokenGuard(token)
     try:
         make = _increment_factory(
             state, DataLayout(data), settings, splits, proposers, token, cap
@@ -149,7 +153,7 @@ def run_increments(
     make: Callable[[], Increment], count: int, token: str
 ) -> int:
     """Run up to `count` increments; return the exit status (see module doc)."""
-    redact = Redactor(token)
+    redact = TokenGuard(token)
     for _ in range(count):
         try:
             summary = run_increment(make())
@@ -159,6 +163,9 @@ def run_increments(
         except CapReachedError as exc:
             typer.echo(f"cap reached: {exc}", err=True)
             return EXIT_CAP
+        except TokenLeakError as exc:
+            typer.echo(f"token leak: {exc}", err=True)
+            return EXIT_LEAK
         except (OSError, ValueError, RuntimeError) as exc:
             typer.echo(
                 f"error: {redact.text(str(exc))}; the saved state is unchanged",

@@ -312,7 +312,7 @@ proposer, minutes per run, model, effort, the pinned versions) are in
 ### The whole experiment, in order
 
 The experimenter's steps, each explained in the section named. Only steps 3
-and 4 use the subscription token.
+and 4 use the subscription token; step 7 revokes it.
 
 1. **Build and check the image** ([Build and check the image](#build-and-check-the-image)).
 
@@ -346,7 +346,9 @@ and 4 use the subscription token.
 
 4. **Run increments** ([Run increments](#run-increments)). Exit status 75
    means a proposer hit the subscription limit: the increment was discarded
-   and the same command can be run again later. Repeat until the budget or
+   and the same command can be run again later. Exit status 4 means the
+   token came back from a sandbox: the increment was discarded; read
+   [The token](#the-token) before running again. Repeat until the budget or
    the cap is used up.
 
    ```bash
@@ -373,17 +375,55 @@ and 4 use the subscription token.
    and the accepted rules to read are in
    `autoresearch/out/proposers/current/evaluation/rules/`.
 
+7. **Revoke the token.** The proposers could read it inside their sandboxes
+   (see [The token](#the-token)), so revoke it when the experiment is over,
+   in the claude.ai account settings where it was created, and close the
+   shell that holds it.
+
 ### Prerequisites
 
 - Docker and the local OpenShell gateway (`openshell status` shows
   `Connected`).
 - The six role stores, built by `stores` with their roles recorded.
 - `CLAUDE_CODE_OAUTH_TOKEN` in the environment of the shell that runs
-  `increment`, created by the experimenter with `claude setup-token`. The
-  script reads it at run time and sends it to each run on standard input;
-  it is never part of the image, an upload, an argument, the state, a
-  transcript or an error message (any occurrence in output, transcripts and
-  downloaded files is replaced by `[redacted]`).
+  `increment`, created by the experimenter with `claude setup-token`. See
+  [The token](#the-token) for what is and is not guaranteed.
+
+### The token
+
+Guaranteed by the script:
+
+- `increment` removes the variable from its own environment as soon as it
+  reads it, so no host child process (`openshell`, `docker`, `git`,
+  `ast-grep`) inherits it; every host child process is also started with an
+  environment that lacks it.
+- It reaches a sandbox only on the standard input of the run's command,
+  never as an argument, an `--env` value, a sandbox setting, part of the
+  image or an upload.
+- Before anything from a run is kept, every transcript line and every
+  downloaded file is searched for it: literally, reversed, as hex in
+  either case, as base64 or base64url at any byte alignment, and as base32
+  in either case at any alignment, each also with whitespace, line breaks
+  or JSON whitespace escapes inserted. A find stops the increment with exit
+  status 4: the saved state is unchanged and the increment's transcripts
+  are deleted. Nothing is redacted and kept. The literal token never
+  reaches the disk; error messages and printed output replace it with
+  `[redacted]`.
+
+Not guaranteed:
+
+- Inside the sandbox the token is in Claude Code's environment, and its
+  tools inherit it: a proposer can read it. Claude Code 2.1.330 has
+  `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`, which strips credentials from tool
+  subprocesses, but on Linux it runs every command under bubblewrap, which
+  needs user namespaces; OpenShell's sandbox refuses them (`unshare -U`
+  fails), so the scrub is not enabled.
+- A proposer can write the token in a form the search does not know
+  (compressed, encrypted, split across files, another encoding). Such a copy
+  would be saved and uploaded to the same proposer again. It cannot leave
+  the sandbox other than through the Anthropic API, the only endpoint the
+  policy allows, and only Claude Code may reach it.
+- Revoke the token when the experiment is over.
 
 ### Build and check the image
 
@@ -442,8 +482,9 @@ an acceptance, each run's exit status and each candidate's verdict.
 refuses to start an increment once N candidates were evaluated.
 
 Exit status: 0 done; 2 an error, with the saved state unchanged; 3 the cap
-is reached; 75 a proposer hit the subscription limit, the increment was
-discarded, and the command can simply be run again later.
+is reached; 4 the token came back from a sandbox, the increment and its
+transcripts were discarded; 75 a proposer hit the subscription limit, the
+increment was discarded, and the command can simply be run again later.
 
 The default state is `autoresearch/out/proposers`:
 
@@ -564,11 +605,9 @@ looks in the transcript, and the time a run takes.
   `result` message or in non-JSON output. The wording is not verified
   against a real limit; check the pilot's transcript if a limit ends a run
   without exit status 75.
-- **The token inside the sandbox.** Claude's tools inherit its environment,
-  so a proposer can read the token. Only its literal occurrences are
-  redacted from what comes back; an encoded copy written to `notes.md` or
-  `work/` would be saved. The network policy lets only Claude Code reach
-  only the Anthropic API.
+- **The token inside the sandbox.** See [The token](#the-token): a
+  proposer can read it, and an encoding the search does not know would be
+  saved.
 - **Rule ids.** The brief says an id starts with `auto-`; `format` also
   requires lowercase hyphenated words. Preflight reports a violation.
 - **Scratch space.** `work/` is saved and uploaded in full at every

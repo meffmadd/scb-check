@@ -51,6 +51,8 @@ from autoresearch.proposers import layout as sandbox
 from autoresearch.proposers.sandbox import Backend
 from autoresearch.proposers.sandbox import SandboxError
 from autoresearch.proposers.settings import ProposerSettings
+from autoresearch.proposers.tokenguard import TokenGuard
+from autoresearch.proposers.tokenguard import TokenLeakError
 from autoresearch.proposers.uploads import ProposerFiles
 from autoresearch.proposers.uploads import Sources
 from autoresearch.proposers.uploads import guard
@@ -61,8 +63,8 @@ from autoresearch.scorer.store import write_json
 DEFAULT_STATE = Path("autoresearch/out/proposers")
 BRIEF = Path(__file__).resolve().parent / "brief.md"
 EXIT_CAP = 3
+EXIT_LEAK = 4
 EXIT_LIMIT = 75
-REDACTED = "[redacted]"
 _CANDIDATE = re.compile(r"[1-9][0-9]*")
 _LIMIT = re.compile(
     r"(usage|rate|session|weekly|5-hour|five-hour) limit|hit your limit"
@@ -137,8 +139,7 @@ class Increment:
 
 def run_increment(increment: Increment) -> dict[str, Any]:
     """Run one increment from the saved state; see the module doc."""
-    if not increment.token:
-        raise ValueError("the subscription token is empty")
+    TokenGuard(increment.token)  # refuses an empty token
     saved = SavedState(increment.state)
     with saved.exclusive():
         saved.recover()
@@ -196,6 +197,12 @@ class _Steps:
             self.sync(root / "stage")
             self.increment.log(f"increment {self.number}: running proposers")
             runs = self.run_proposers()
+            if leaked := sorted(p for p, run in runs.items() if run.leaked):
+                self.discard_attempt()
+                raise TokenLeakError(
+                    f"the transcript of proposer(s) {', '.join(leaked)} holds "
+                    "the token; the increment and its transcripts were discarded"
+                )
             if limited := sorted(p for p, run in runs.items() if run.limited):
                 raise LimitReachedError(
                     f"proposer(s) {', '.join(limited)} hit the subscription "
@@ -254,17 +261,23 @@ class _Steps:
             futures = {p: pool.submit(self.run_proposer, p) for p in names}
             return {p: future.result() for p, future in futures.items()}
 
+    def discard_attempt(self) -> None:
+        """Delete this increment's streamed transcripts."""
+        shutil.rmtree(self.attempt, ignore_errors=True)
+
     def run_proposer(self, proposer: str) -> _Run:
-        redact = Redactor(self.increment.token)
-        limited = False
-        with (self.attempt / f"{proposer}.jsonl").open(
-            "w", encoding="utf-8"
-        ) as transcript:
+        guard = TokenGuard(self.increment.token)
+        limited = leaked = False
+        path = self.attempt / f"{proposer}.jsonl"
+        with path.open("w", encoding="utf-8") as transcript:
 
             def on_line(line: str) -> None:
-                nonlocal limited
+                nonlocal limited, leaked
                 limited = limited or is_limit_error(line)
-                transcript.write(redact.text(line))
+                leaked = leaked or guard.found(line.encode("utf-8"))
+                # The literal token never reaches the disk; the run is
+                # discarded anyway when any encoding of it appears.
+                transcript.write(guard.text(line))
                 transcript.flush()
 
             status = self.backend.run(
@@ -278,17 +291,24 @@ class _Steps:
                 timeout=self.settings.run_minutes * 60,
                 on_line=on_line,
             )
-        return _Run(status=status, limited=limited)
+        leaked = leaked or guard.found(path.read_bytes())
+        return _Run(status=status, limited=limited, leaked=leaked)
 
     # -- collect ------------------------------------------------------------
 
     def download(self, proposer: str, target: Path) -> Path:
-        """Download outbox, notes and scratch space; drop links; redact the token."""
+        """Download outbox, notes and scratch space; drop links; refuse the token."""
         name = self.settings.sandbox(proposer)
         target.mkdir(parents=True)
         for path in (sandbox.OUTBOX, sandbox.NOTES, sandbox.WORK):
             self.backend.download(name, path, target / path)
-        sanitize(target, Redactor(self.increment.token))
+        sanitize(target)
+        if TokenGuard(self.increment.token).files_with_token([target]):
+            self.discard_attempt()
+            raise TokenLeakError(
+                f"files downloaded from proposer {proposer} hold the token; "
+                "the increment and its transcripts were discarded"
+            )
         return target
 
     def collect(
@@ -404,6 +424,7 @@ class _Steps:
 class _Run:
     status: int
     limited: bool
+    leaked: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -449,23 +470,8 @@ def is_limit_error(line: str) -> bool:
     return bool(failed and _LIMIT.search(text))
 
 
-@dataclass(frozen=True, slots=True)
-class Redactor:
-    """Replaces the token wherever it appears."""
-
-    token: str
-
-    def text(self, value: str) -> str:
-        """`value` with every occurrence of the token replaced."""
-        return value.replace(self.token, REDACTED)
-
-    def data(self, value: bytes) -> bytes:
-        """`value` with every occurrence of the token replaced."""
-        return value.replace(self.token.encode("utf-8"), REDACTED.encode())
-
-
-def sanitize(root: Path, redact: Redactor) -> None:
-    """Keep only folders and regular files below `root`; redact the token in files."""
+def sanitize(root: Path) -> None:
+    """Keep only folders and regular files below `root`."""
     for directory, folders, names in os.walk(root):
         here = Path(directory)
         for name in [*folders, *names]:
@@ -474,11 +480,6 @@ def sanitize(root: Path, redact: Redactor) -> None:
                 path.unlink()
                 if name in folders:
                     folders.remove(name)
-            elif path.is_file():
-                data = path.read_bytes()
-                cleaned = redact.data(data)
-                if cleaned != data:
-                    path.write_bytes(cleaned)
 
 
 def read_progress(generation: Path | None) -> Progress:

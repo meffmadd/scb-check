@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import base64
 import json
+import os
+import subprocess
 from collections.abc import Callable
 from collections.abc import Iterator
 from pathlib import Path
@@ -25,7 +28,11 @@ from autoresearch.proposers.increment import LimitReachedError
 from autoresearch.proposers.increment import RunRecordError
 from autoresearch.proposers.increment import SavedState
 from autoresearch.proposers.increment import run_increment
+from autoresearch.proposers.sandbox import OpenShell
 from autoresearch.proposers.sandbox import SandboxError
+from autoresearch.proposers.sandbox import host_environment
+from autoresearch.proposers.tokenguard import TokenGuard
+from autoresearch.proposers.tokenguard import TokenLeakError
 from autoresearch.proposers.uploads import UploadRefusedError
 
 
@@ -326,30 +333,117 @@ def test_a_sync_restores_read_only_paths_and_keeps_notes_and_scratch(
     assert list((sandbox / "outbox").iterdir()) == []
 
 
-def test_the_token_is_kept_out_of_state_and_transcripts(world: World) -> None:
-    """The token is kept out of state and transcripts."""
+def _encodings(token: str) -> dict[str, bytes]:
+    """The token as a proposer might smuggle it out."""
+    raw = token.encode()
+    wrapped = base64.b64encode(b"x" + raw).decode()
+    return {
+        "literal": raw,
+        "reversed": raw[::-1],
+        "hex": raw.hex().encode(),
+        "HEX": raw.hex().upper().encode(),
+        "base64": base64.b64encode(raw),
+        "base64 shifted": base64.b64encode(b"ab" + raw),
+        "base64url": base64.urlsafe_b64encode(b"?" + raw),
+        "base64 wrapped": "\n".join(
+            wrapped[k : k + 20] for k in range(0, len(wrapped), 20)
+        ).encode(),
+        "base32": base64.b32encode(b"abc" + raw),
+        "base32 lower": base64.b32encode(raw).lower(),
+        "spaced": b" ".join(raw[k : k + 7] for k in range(0, len(raw), 7)),
+    }
+
+
+@pytest.mark.parametrize("encoding", list(_encodings(TOKEN)))
+@pytest.mark.parametrize("where", ["notes", "work", "outbox", "transcript"])
+def test_the_token_in_any_encoding_discards_the_increment(
+    world: World, encoding: str, where: str
+) -> None:
+    """The token in any encoding discards the increment."""
+    run_increment(world.increment())
+    before = tree_digest(world.root / "state" / "current")
+    data = _encodings(TOKEN)[encoding]
 
     def leaky(workdir: Path, token: str, emit: Callable[[str], None]) -> int:
         assert token == TOKEN
-        emit(json.dumps({"type": "user", "content": f"env: {token}"}) + "\n")
-        (workdir / "notes.md").write_text(f"token={token}")
-        (workdir / "work" / "env.txt").write_text(token)
         write_candidate(workdir / "outbox" / "1", "auto-a")
-        rule = workdir / "outbox" / "1" / "rule.yml"
-        rule.write_text(rule.read_text() + f"# {token}\n")
+        targets = {
+            "notes": workdir / "notes.md",
+            "work": workdir / "work" / "deep" / "x.bin",
+            "outbox": workdir / "outbox" / "1" / "positive" / "p0.py",
+        }
+        if where == "transcript":
+            emit(json.dumps({"type": "user", "content": data.decode()}) + "\n")
+        else:
+            targets[where].parent.mkdir(parents=True, exist_ok=True)
+            targets[where].write_bytes(b"prefix " + data + b" suffix")
         return 0
 
     world.sandboxes.proposers = {"p1": leaky}
 
-    run_increment(world.increment())
+    with pytest.raises(TokenLeakError):
+        run_increment(world.increment())
 
-    files = [p for p in (world.root / "state").rglob("*") if p.is_file()]
-    assert files
-    assert not [p for p in files if TOKEN.encode() in p.read_bytes()]
-    assert (
-        "[redacted]"
-        in (_saved(world) / "proposers" / "p1" / "notes.md").read_text()
+    assert tree_digest(world.root / "state" / "current") == before
+    assert not list((world.root / "state" / "attempts").rglob("*.jsonl"))
+    assert world.evaluator.calls == 1
+
+
+def test_text_without_the_token_is_not_taken_for_it() -> None:
+    """Text without the token is not taken for it."""
+    guard = TokenGuard(TOKEN)
+    other = TOKEN.replace("FAKE", "REAL")
+
+    assert not guard.found(other.encode() + base64.b64encode(other.encode()))
+    assert not guard.found(TOKEN[: len(TOKEN) // 2].encode())
+
+
+def test_host_processes_never_see_the_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Host processes never see the token."""
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", TOKEN)
+    seen: list[dict[str, str]] = []
+
+    def record(
+        command: list[str], **kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        env = kwargs["env"]
+        assert isinstance(env, dict)
+        seen.append({str(k): str(v) for k, v in env.items()})
+        return subprocess.CompletedProcess(command, 1, "", "")
+
+    monkeypatch.setattr("autoresearch.proposers.sandbox.subprocess.run", record)
+    OpenShell("image", Path("policy.yaml")).exists("x")
+
+    assert seen
+    assert all("CLAUDE_CODE_OAUTH_TOKEN" not in env for env in seen)
+    assert "CLAUDE_CODE_OAUTH_TOKEN" not in host_environment()
+
+
+def test_the_command_takes_the_token_out_of_its_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The command takes the token out of its environment."""
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", TOKEN)
+    monkeypatch.setattr(
+        "autoresearch.proposers.cli.configure_logging", lambda _: None
     )
+    during: list[bool] = []
+
+    def factory(*_: object) -> None:
+        during.append("CLAUDE_CODE_OAUTH_TOKEN" in os.environ)
+        raise ValueError(f"cannot start with {TOKEN}")
+
+    monkeypatch.setattr(
+        "autoresearch.proposers.cli._increment_factory", factory
+    )
+
+    result = CliRunner().invoke(app, ["increment"])
+
+    assert during == [False]
+    assert result.exit_code == 2
+    assert TOKEN not in result.output
 
 
 def test_a_missing_sandbox_is_recreated_from_the_saved_state(
