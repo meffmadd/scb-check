@@ -485,6 +485,8 @@ checks (details in [`proposers/check.py`](proposers/check.py)):
 - that processes left by a timed-out command (detached with `setsid` and a
   double fork) are still alive after `exec --timeout` returns and are all
   ended by `stop`, which refuses to run on the host;
+- that the filesystem policy is enforced (Landlock): a world-readable file
+  outside the policy's paths cannot be read, and `/` cannot be listed;
 - that the increment's download of a spoiled outbox (a link to
   `/etc/passwd`, a hard link, an oversized file, an unreadable folder,
   notes that are a link, scratch space with a link up the tree) takes the

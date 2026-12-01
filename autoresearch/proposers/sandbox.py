@@ -29,6 +29,7 @@ from autoresearch.proposers.layout import WORKDIR
 type LineSink = Callable[[str], None]
 
 _GRACE_SECONDS = 120
+_READY_SECONDS = 600
 
 
 def _bounded(stream: IO[bytes], limit: int) -> bytes:
@@ -152,6 +153,13 @@ class OpenShell:
             "--no-auto-providers",
             timeout=1800,
         )
+        # `--detach` returned with the sandbox ready in every observed case;
+        # wait anyway rather than rely on it.
+        deadline = time.monotonic() + _READY_SECONDS
+        while not self.exists(name):
+            if time.monotonic() > deadline:
+                raise SandboxError(f"sandbox {name} did not become ready")
+            time.sleep(2)
 
     def upload(self, name: str, local: Path) -> None:  # noqa: D102 - see Backend
         # The sources live outside version control, but the command filters

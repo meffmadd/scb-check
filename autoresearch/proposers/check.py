@@ -30,6 +30,9 @@ guard) and checks:
   with `setsid` and a double fork, are still alive after `exec --timeout`
   returns (recorded), and `stop` ends all of them while the sandbox stays
   ready; the program refuses to run outside a sandbox;
+- `landlock`: the filesystem policy is enforced: a world-readable file
+  outside the policy's paths (`/var/lib/dpkg/status`) cannot be read, and
+  `/` cannot be listed;
 - `download_safe`: with a good candidate next to candidates holding a link
   to /etc/passwd, a hard link, an oversized file and an unreadable folder,
   notes that are a link and scratch space with a link up the tree, the
@@ -220,6 +223,7 @@ def check_sandbox(
             checks["network"] = _network(probe)
             checks["token_route"] = _token_route(probe, backend, name)
             checks["processes_stopped"] = _processes(probe, backend, name)
+            checks["landlock"] = _landlock(probe)
             checks["download_safe"] = _download(
                 probe, backend, name, settings, Path(scratch)
             )
@@ -536,4 +540,25 @@ def _download(
         "prepared": prepared,
         "report": report,
         "files": files,
+    }
+
+
+def _landlock(probe: _Probe) -> dict[str, Any]:
+    readable, _ = probe.shell("cat /var/lib/dpkg/status > /dev/null")
+    listable, _ = probe.shell("ls / > /dev/null")
+    world_readable, _ = probe(
+        (
+            "python3",
+            "-I",
+            "-c",
+            "import os, stat, sys; "
+            "sys.exit(0 if os.stat('/var/lib/dpkg/status').st_mode "
+            "& stat.S_IROTH else 1)",
+        )
+    )
+    return {
+        "ok": readable != 0 and listable != 0 and world_readable == 0,
+        "outside_file_readable": readable == 0,
+        "root_listable": listable == 0,
+        "file_mode_allows_reading": world_readable == 0,
     }
