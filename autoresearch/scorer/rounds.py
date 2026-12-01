@@ -34,6 +34,8 @@ from pathlib import Path
 from typing import Any
 
 from autoresearch.scorer.astgrep import require_ast_grep
+from autoresearch.scorer.binding import current_binding
+from autoresearch.scorer.binding import require_binding
 from autoresearch.scorer.gates import FORMAT
 from autoresearch.scorer.gates import OwnTrend
 from autoresearch.scorer.gates import measure
@@ -48,6 +50,7 @@ from autoresearch.scorer.rates import union_lines
 from autoresearch.scorer.roles import DataLayout
 from autoresearch.scorer.roles import open_role
 from autoresearch.scorer.settings import Settings
+from autoresearch.scorer.splits import DEFAULT_SPLIT_FILE
 from autoresearch.scorer.state import AcceptedRule
 from autoresearch.scorer.state import ExperimentState
 from autoresearch.scorer.store import Corpus
@@ -85,9 +88,12 @@ def run_round(
     layout: DataLayout,
     state: ExperimentState,
     settings: Settings,
+    split_file: Path = DEFAULT_SPLIT_FILE,
 ) -> dict[str, Any]:
     """Evaluate every candidate folder in `candidates_dir`; see the module doc."""
     state.ledger.refuse_after_final("round")
+    binding = current_binding(layout, settings, split_file)
+    require_binding(state.ledger.records(), binding)
     if store_spent(layout.store("test")):
         raise FinalLockError(
             f"the test store at {layout.store('test')} was scored by a final "
@@ -99,7 +105,7 @@ def run_round(
     clean_mean_rate(gate, {})
     state.recover()
     accepted = state.accepted_rules()
-    work = _Round(state, settings, validation)
+    work = _Round(state, settings, validation, binding)
     fresh = work.answer_known(_read_candidates(candidates_dir))
     well_formed = work.check_formats(
         fresh, _taken_ids(fresh, validation.native_rule_ids, accepted)
@@ -127,7 +133,11 @@ class _Round:
     """Verdicts and ledger records of one round as it proceeds."""
 
     def __init__(
-        self, state: ExperimentState, settings: Settings, validation: Corpus
+        self,
+        state: ExperimentState,
+        settings: Settings,
+        validation: Corpus,
+        binding: dict[str, Any],
     ) -> None:
         self.state = state
         self.settings = settings
@@ -136,7 +146,7 @@ class _Round:
         self.common = {
             "round": self.number,
             "time": datetime.now(UTC).isoformat(timespec="seconds"),
-            "config_sha256": settings.sha256,
+            **binding,
             "seed": settings.seed,
         }
         self.verdicts: dict[str, str] = {}

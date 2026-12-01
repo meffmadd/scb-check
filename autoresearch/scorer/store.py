@@ -64,7 +64,7 @@ _EXTRA_RULES_ENV = "SCB_CHECK_EXTRA_SLOP_RULES"
 _META = "store.json"
 _BUILD_LOCK = ".build.lock"
 _FINAL_LOCK = ".final.lock"
-_SPENT = "final_used"
+SPENT_KEY = "final_used"
 
 
 class StoreError(ValueError):
@@ -395,7 +395,11 @@ def _build(  # noqa: PLR0913 - the inputs of one build
             "manifests": [str(manifest.path) for manifest in manifests],
             "locked": locked,
             "role": role,
-            **({_SPENT: previous[_SPENT]} if _SPENT in previous else {}),
+            **(
+                {SPENT_KEY: previous[SPENT_KEY]}
+                if SPENT_KEY in previous
+                else {}
+            ),
         }
     )
     with rules_file() as native_rules:
@@ -547,8 +551,8 @@ def load_corpus(store_dir: Path, *, unlock: bool = False) -> Corpus:
             f"store at {store.root} is locked: it is read only by the final "
             "evaluation"
         )
-    if unlock and _SPENT in meta:
-        raise StoreSpentError(_spent_message(store, meta[_SPENT]))
+    if unlock and SPENT_KEY in meta:
+        raise StoreSpentError(_spent_message(store, meta[SPENT_KEY]))
     _refuse_extra_rules()
     config_path = Path(str(meta["config"]))
     identity = current_identity(load_config(config_path, Path.cwd()))
@@ -587,7 +591,7 @@ def load_corpus(store_dir: Path, *, unlock: bool = False) -> Corpus:
 
 def store_spent(store_dir: Path) -> bool:
     """Whether a final evaluation has claimed the store."""
-    return _SPENT in (Store(store_dir).read_meta() or {})
+    return SPENT_KEY in (Store(store_dir).read_meta() or {})
 
 
 def claim_for_final(
@@ -608,10 +612,10 @@ def claim_for_final(
         for store, meta in zip(stores, metas, strict=True):
             if meta is None:
                 raise StoreError(f"no scorer store at {store.root}")
-            if _SPENT in meta:
-                raise StoreSpentError(_spent_message(store, meta[_SPENT]))
+            if SPENT_KEY in meta:
+                raise StoreSpentError(_spent_message(store, meta[SPENT_KEY]))
         for store, meta in zip(stores, metas, strict=True):
-            store.write_meta({**(meta or {}), _SPENT: dict(record)})
+            store.write_meta({**(meta or {}), SPENT_KEY: dict(record)})
 
 
 def _spent_message(store: Store, record: object) -> str:

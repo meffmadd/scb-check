@@ -249,6 +249,15 @@ the verdict file is written after it. The next round (or `final`) first
 finishes a committed round's renames and verdict file and discards the
 staging of an uncommitted one, so an interrupted round needs no repair.
 
+Every ledger record carries the run's binding: the digest of the
+thresholds file (`config_sha256`), of the split file (`split_sha256`,
+`--splits`, which also covers the clean pins) and of each role store
+(`stores_sha256`: metadata, generated manifests and snapshot records).
+A round or the final refuses to run when any of them differs from the
+state's first record, so data roles and thresholds cannot move in the
+middle of an experiment. Re-running `split`, `corpus` or `stores` with
+other results therefore needs a new state.
+
 A demonstration or trial must use its own `--state` directory, never the
 real experiment's.
 

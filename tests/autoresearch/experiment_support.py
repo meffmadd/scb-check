@@ -33,6 +33,7 @@ from autoresearch.scorer.rounds import run_round
 from autoresearch.scorer.settings import Settings
 from autoresearch.scorer.settings import load_settings
 from autoresearch.scorer.splits import BenchmarkSplit
+from autoresearch.scorer.splits import write_benchmark
 from autoresearch.scorer.state import ExperimentState
 
 LINES = 60
@@ -116,6 +117,7 @@ class Experiment:
     root: Path
     layout: DataLayout
     settings: Settings
+    split_file: Path
 
 
 @dataclass(frozen=True)
@@ -133,12 +135,16 @@ class Run:
             self.experiment.layout,
             self.state,
             settings or self.experiment.settings,
+            self.experiment.split_file,
         )
 
     def final(self) -> dict[str, Any]:
         """Run the final evaluation."""
         return run_final(
-            self.experiment.layout, self.state, self.experiment.settings
+            self.experiment.layout,
+            self.state,
+            self.experiment.settings,
+            self.experiment.split_file,
         )
 
     def add(self, name: str, rule_id: str, **options: Any) -> Path:  # noqa: ANN401 - candidate options
@@ -259,7 +265,11 @@ def build_experiment(
     config = root / "scb-check.toml"
     config.write_text("exclude = []\n", encoding="utf-8")
     build_role_stores(layout, by_role, config, jobs=1)
-    return Experiment(root, layout, write_settings(root / "config.toml"))
+    split_file = root / "splits.toml"
+    write_benchmark(split_file, split)
+    return Experiment(
+        root, layout, write_settings(root / "config.toml"), split_file
+    )
 
 
 def _manifest(path: Path, series: Mapping[str, Mapping[str, Path]]) -> Path:

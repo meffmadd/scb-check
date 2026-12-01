@@ -2,8 +2,9 @@
 
 This is the only code that opens the locked `test` and `final` stores. It
 refuses to run when the ledger already holds a final record, checks every
-precondition (stores fresh, ast-grep working, accepted rules matching the
-ledger, a non-empty set), then marks the `test` and `final` stores as used
+precondition (thresholds, split and stores as bound by the state's first
+record, stores fresh, ast-grep working, accepted rules matching the ledger,
+a non-empty set), then marks the `test` and `final` stores as used
 and appends a `final-start` record before scoring anything, so that even an
 interrupted run spends the test block. The mark lives in the stores, so no
 later final evaluation can score them again, whatever its state directory.
@@ -28,9 +29,12 @@ from collections.abc import Sequence
 from dataclasses import asdict
 from datetime import UTC
 from datetime import datetime
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from autoresearch.scorer.astgrep import require_ast_grep
+from autoresearch.scorer.binding import current_binding
+from autoresearch.scorer.binding import require_binding
 from autoresearch.scorer.bootstrap import Interval
 from autoresearch.scorer.bootstrap import difference_interval
 from autoresearch.scorer.bootstrap import resample_weights
@@ -49,6 +53,7 @@ from autoresearch.scorer.scoring import RuleSet
 from autoresearch.scorer.scoring import evaluate
 from autoresearch.scorer.settings import Settings
 from autoresearch.scorer.settings import settings_record
+from autoresearch.scorer.splits import DEFAULT_SPLIT_FILE
 from autoresearch.scorer.state import AcceptedRule
 from autoresearch.scorer.state import ExperimentState
 from autoresearch.scorer.store import Corpus
@@ -63,11 +68,16 @@ if TYPE_CHECKING:
 
 
 def run_final(
-    layout: DataLayout, state: ExperimentState, settings: Settings
+    layout: DataLayout,
+    state: ExperimentState,
+    settings: Settings,
+    split_file: Path = DEFAULT_SPLIT_FILE,
 ) -> dict[str, Any]:
     """Score the frozen auto set once on test and the final clean projects."""
     ledger = state.ledger
     ledger.refuse_after_final("final evaluation")
+    binding = current_binding(layout, settings, split_file)
+    require_binding(ledger.records(), binding)
     state.recover()
     accepted = state.accepted_rules()
     if not accepted:
@@ -88,7 +98,7 @@ def run_final(
                 "kind": "final-start",
                 "time": started,
                 "accepted": sorted(rule.digest for rule in accepted),
-                "config_sha256": settings.sha256,
+                **binding,
                 "seed": settings.seed,
             }
         ]
@@ -99,7 +109,7 @@ def run_final(
             {
                 "kind": "final",
                 "time": _now(),
-                "config_sha256": settings.sha256,
+                **binding,
                 "seed": settings.seed,
                 **result,
             }

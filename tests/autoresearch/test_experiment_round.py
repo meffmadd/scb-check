@@ -3,16 +3,22 @@
 import json
 import re
 import shutil
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 from experiment_support import Run
 from experiment_support import build_experiment
 from experiment_support import candidate
+from experiment_support import write_settings
 from scorer_support import RULE_A
 
+from autoresearch.scorer.binding import BindingError
 from autoresearch.scorer.ledger import ACCEPTED
 from autoresearch.scorer.ledger import Ledger
+from autoresearch.scorer.roles import ROLES
+from autoresearch.scorer.roles import DataLayout
+from autoresearch.scorer.rounds import run_round
 from autoresearch.scorer.state import ExperimentState
 from autoresearch.scorer.store import StoreError
 
@@ -446,3 +452,48 @@ def test_a_clean_project_without_code_stops_the_round(tmp_path: Path) -> None:
     with pytest.raises(StoreError, match="without SLOC"):
         hollow.round()
     assert hollow.state.ledger.records() == ()
+
+
+def test_every_record_carries_the_binding(run: Run) -> None:
+    """Every record carries the binding."""
+    run.add("good", "auto-good")
+    run.add("broken", "auto-other", positives=0)
+
+    run.round()
+
+    records = run.state.ledger.records()
+    assert {r["kind"] for r in records} == {"format", "evaluation", "round"}
+    for record in records:
+        assert record["config_sha256"] == run.experiment.settings.sha256
+        assert len(record["split_sha256"]) == 64
+        assert sorted(record["stores_sha256"]) == sorted(ROLES)
+
+
+@pytest.mark.parametrize("change", ["settings", "split", "store"])
+def test_a_round_refuses_changed_thresholds_split_or_stores(
+    run: Run, tmp_path: Path, change: str
+) -> None:
+    """A round refuses changed thresholds, split or stores."""
+    run.add("good", "auto-good")
+    run.round()
+    experiment = run.experiment
+    settings = experiment.settings
+    split_file = experiment.split_file
+    if change == "settings":
+        settings = write_settings(tmp_path / "c.toml", bootstrap__seed=7)
+    elif change == "split":
+        split_file = tmp_path / "splits.toml"
+        split_file.write_bytes(experiment.split_file.read_bytes() + b"\n")
+    else:
+        # Another validation store at the same place (a copy of the data).
+        data = tmp_path / "data"
+        shutil.copytree(experiment.layout.root, data)
+        record = next((data / "stores" / "validation" / "snapshots").iterdir())
+        record.write_text(record.read_text("utf-8") + " ", "utf-8")
+        experiment = replace(experiment, layout=DataLayout(data))
+
+    with pytest.raises(BindingError):
+        run_round(
+            run.candidates, experiment.layout, run.state, settings, split_file
+        )
+    assert len(run.records("round")) == 1

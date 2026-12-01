@@ -162,6 +162,7 @@ def round_(
     data: DataOption = DEFAULT_DATA,
     state: StateOption = DEFAULT_STATE,
     settings: SettingsOption = DEFAULT_CONFIG,
+    splits: SplitOption = DEFAULT_SPLIT_FILE,
 ) -> None:
     """Run one round: format, merge, gates best-first, ledger and verdicts."""
     configure_logging(0)
@@ -172,6 +173,7 @@ def round_(
                 DataLayout(data),
                 ExperimentState(state),
                 load_settings(settings),
+                splits,
             )
         )
     )
@@ -181,6 +183,7 @@ def final(
     data: DataOption = DEFAULT_DATA,
     state: StateOption = DEFAULT_STATE,
     settings: SettingsOption = DEFAULT_CONFIG,
+    splits: SplitOption = DEFAULT_SPLIT_FILE,
     confirm: Annotated[  # noqa: FBT002 - a CLI flag
         bool,
         typer.Option(
@@ -204,6 +207,7 @@ def final(
                 DataLayout(data),
                 ExperimentState(state),
                 load_settings(settings),
+                splits,
             )
         )
     )
