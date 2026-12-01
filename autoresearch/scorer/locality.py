@@ -56,7 +56,10 @@ match.
 
 Fragments depend only on the content, so they are written once per store,
 under `locality/`, named by the SHA-256 of their bytes, and shared by every
-rule; identical fragments are scanned once per rule.
+rule; identical fragments are scanned once per rule. The cache folder is
+keyed by `FRAGMENT_FORMAT`, the level, `max_match_lines` and the versions
+of tree-sitter, tree-sitter-python and ast-grep, so other versions never
+reuse fragments cut by these.
 """
 
 from __future__ import annotations
@@ -67,6 +70,7 @@ import textwrap
 from collections.abc import Iterator
 from collections.abc import Mapping
 from dataclasses import dataclass
+from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 
@@ -88,6 +92,8 @@ LINE = "line"
 # Bump when the fragments of a level change, so cached ones are not reused.
 FRAGMENT_FORMAT = 8
 _PARSER = Parser(Language(tree_sitter_python.language()))
+# The packages whose versions key the fragment cache.
+_CUTTERS = ("tree-sitter", "tree-sitter-python", "ast-grep-cli")
 _FUNCTION = "function_definition"
 _CLASS = "class_definition"
 _DECORATED = "decorated_definition"
@@ -426,13 +432,26 @@ def content_units(corpus: Corpus, cid: str, locality: Locality) -> FileUnits:
     return units
 
 
+def parser_versions() -> dict[str, str]:
+    """Versions of what cuts the fragments and of what scans them."""
+    return {name: version(name) for name in _CUTTERS}
+
+
 def _cache_dir(corpus: Corpus, locality: Locality) -> Path:
-    key = (
-        f"line-{locality.max_match_lines}"
-        if locality.level == LINE
-        else FUNCTION
+    """The cache of one level, keyed by everything its fragments depend on."""
+    key = json.dumps(
+        {
+            "format": FRAGMENT_FORMAT,
+            "level": locality.level,
+            "max_match_lines": locality.max_match_lines
+            if locality.level == LINE
+            else None,
+            "versions": parser_versions(),
+        },
+        sort_keys=True,
     )
-    return corpus.store.root / "locality" / f"v{FRAGMENT_FORMAT}-{key}"
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+    return corpus.store.root / "locality" / f"{locality.level}-{digest}"
 
 
 def _fragment_path(cache: Path, digest: str) -> Path:

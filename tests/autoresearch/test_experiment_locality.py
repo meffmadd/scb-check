@@ -961,3 +961,26 @@ def test_lines_inside_a_multi_line_string_are_no_windows(
     result = _measure(store_of, tmp_path, rule, LINE, app=STRINGS)
 
     assert (result["matches"], result["survived"], result["extra"]) == (1, 1, 0)
+
+
+def test_fragments_cached_for_another_parser_are_not_reused(
+    store_of: Callable[..., Corpus],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Units come from tree-sitter-python: other versions cut afresh."""
+    corpus = store_of(app=APP)
+    rule = tmp_path / "rule.yml"
+    rule.write_text(PLAIN.lstrip(), encoding="utf-8")
+    assert measure_locality(corpus, rule, FUNCTION)["survived"] == 3
+    # What another parser might have left: the same contents, no units.
+    for index in (corpus.store.root / "locality").rglob("index/*.json"):
+        index.write_text('{"parsed": true, "units": []}', encoding="utf-8")
+    assert measure_locality(corpus, rule, FUNCTION)["survived"] == 0
+
+    monkeypatch.setattr(
+        "autoresearch.scorer.locality.parser_versions",
+        lambda: {"tree-sitter-python": "0.0.0"},
+    )
+
+    assert measure_locality(corpus, rule, FUNCTION)["survived"] == 3
