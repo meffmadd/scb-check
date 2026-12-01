@@ -1,10 +1,12 @@
 """Fakes for the increment tests: sandboxes in temporary folders, canned verdicts.
 
-`FakeSandboxes` stands in for OpenShell. Each sandbox's working directory is
-a folder; shell commands (the sync script) run there for real, the
-preflight preparation does nothing, and the proposer run calls a fake
-proposer: a function that writes into the working directory and prints
-transcript lines.
+`FakeSandboxes` stands in for OpenShell. A sandbox is two folders, its
+working directory and its /tmp. The host's programs (`remote.py`) run for
+real, with the sandbox paths in their arguments mapped to those folders;
+the preflight preparation does nothing; the proposer run calls a fake
+proposer, a function that writes into the working directory (and the /tmp
+folder next to it) and prints transcript lines. Any other command is
+refused, so no test runs a stray command on the host.
 
 `FakeEvaluator` stands in for #40's round: it reads each candidate's rule
 id, looks up a canned verdict (default `trend`), copies accepted candidates
@@ -18,6 +20,7 @@ import hashlib
 import json
 import shutil
 import subprocess
+import sys
 from collections.abc import Callable
 from collections.abc import Mapping
 from collections.abc import Sequence
@@ -31,6 +34,9 @@ from autoresearch.proposers.increment import PREPARE
 from autoresearch.proposers.increment import PROPOSER_SCRIPT
 from autoresearch.proposers.increment import Increment
 from autoresearch.proposers.increment import RoundOutcome
+from autoresearch.proposers.layout import WORKDIR
+from autoresearch.proposers.remote import TMP
+from autoresearch.proposers.remote import program_name
 from autoresearch.proposers.settings import ProposerSettings
 from autoresearch.proposers.settings import load_proposer_settings
 from autoresearch.proposers.uploads import Snapshot
@@ -88,14 +94,21 @@ class FakeSandboxes:
     created: list[str] = field(default_factory=list)
     uploaded: list[Path] = field(default_factory=list)
     failures: dict[str, Exception] = field(default_factory=dict)
+    fail_once: dict[str, Exception] = field(default_factory=dict)
 
     def _fail(self, step: str) -> None:
         if step in self.failures:
             raise self.failures[step]
+        if step in self.fail_once:
+            raise self.fail_once.pop(step)
 
     def workdir(self, name: str) -> Path:
         """A sandbox's working directory."""
         return self.sandboxes[name]
+
+    def tmp(self, name: str) -> Path:
+        """A sandbox's /tmp."""
+        return self.sandboxes[name].parent / "tmp"
 
     def exists(self, name: str) -> bool:  # noqa: D102 - see Backend
         return name in self.sandboxes
@@ -104,13 +117,27 @@ class FakeSandboxes:
         self._fail("create")
         workdir = self.root / name / "sandbox"
         workdir.mkdir(parents=True)
+        (workdir.parent / "tmp").mkdir()
         self.sandboxes[name] = workdir
         self.created.append(name)
 
     def upload(self, name: str, local: Path) -> None:  # noqa: D102 - see Backend
         self._fail("upload")
         self.uploaded.extend(p for p in local.rglob("*") if p.is_file())
-        shutil.copytree(local, self.workdir(name) / local.name)
+        # Like OpenShell: an upload merges into an existing folder.
+        shutil.copytree(
+            local, self.workdir(name) / local.name, dirs_exist_ok=True
+        )
+
+    def _path(self, name: str, argument: str) -> str:
+        """A sandbox path as the folder that stands in for it."""
+        for prefix, folder in (
+            (WORKDIR, self.workdir(name)),
+            (TMP, self.tmp(name)),
+        ):
+            if argument == prefix or argument.startswith(prefix + "/"):
+                return str(folder) + argument.removeprefix(prefix)
+        return argument
 
     def run(  # noqa: D102 - see Backend
         self,
@@ -122,15 +149,34 @@ class FakeSandboxes:
         on_line: Callable[[str], None] | None = None,
     ) -> int:
         workdir = self.workdir(name)
+        sink = on_line or (lambda _: None)
         if tuple(argv) == PREPARE:
             return 0
         if tuple(argv[:3]) == ("sh", "-c", PROPOSER_SCRIPT):
             self._fail("run")
             proposer = self.proposers.get(name.rsplit("-", 1)[-1], idle)
-            return proposer(
-                workdir, stdin.decode().strip(), on_line or (lambda _: None)
+            return proposer(workdir, stdin.decode().strip(), sink)
+        which = program_name(argv)
+        if which is None:
+            raise AssertionError(
+                f"the fake runs no unknown command: {argv[:3]}"
             )
-        return subprocess.run(argv, cwd=workdir, check=False).returncode  # noqa: S603 - the sync script
+        self._fail(which)
+        result = subprocess.run(  # noqa: S603 - the host's own program text
+            [
+                sys.executable,
+                "-I",
+                "-c",
+                argv[3],
+                *(self._path(name, arg) for arg in argv[4:]),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        for line in result.stdout.splitlines():
+            sink(line + "\n")
+        return result.returncode
 
     def download(self, name: str, path: str, local: Path) -> bool:  # noqa: D102 - see Backend
         self._fail("download")

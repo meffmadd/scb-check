@@ -12,12 +12,16 @@ guard) and checks:
   the filesystem (every top-level entry of the image, `/proc`, `/sys` and
   `/dev` aside), has the content of a held-out store, and no host path
   exists;
-- `read_only_restored`: read-only paths are not writable, and a tampered
-  training file and verdict history are restored by the next sync;
+- `read_only_restored`: read-only paths are not writable; a tampered
+  training file and verdict history are restored by the next sync, and
+  planted leftovers (a pre-made `.sync`, `CLAUDE.md`, `.claude/`, read-only
+  and unreadable folders, a file in /tmp) are gone after it (the sync
+  itself verifies that `/sandbox` and `/tmp` hold exactly the upload);
 - `ast_grep`: `/usr/bin/sg` is the Linux group utility, `ast-grep` runs,
   and scb-check's own boundary finds a match through its fallback;
 - `preflight`: a hand-written candidate passes `format` and gets a report
-  without τ;
+  without τ, while modules planted in the working directory and the user
+  site that would shadow the tool's own are not imported;
 - `network`: no program but Claude Code reaches any host (example.com,
   pypi.org, and api.anthropic.com from python are all blocked);
 - `token_route`: a fake value sent on standard input arrives in the
@@ -70,6 +74,28 @@ printf 'print(1)\n' > outbox/1/positive/a.py
 printf 'def f():\n    print("x")\n' > outbox/1/positive/b.py
 printf 'x = 1\n' > outbox/1/negative/a.py
 printf 'log(1)\n' > outbox/1/negative/b.py
+"""
+# Leftovers a proposer could plant for the next sync to trip over or keep.
+_PLANT = r"""set -eu
+mkdir -p .sync/train/mvvault .claude work/stuck/deep outbox/7/locked .local/bin
+echo 'x = 1' > .sync/train/mvvault/evil.py
+echo 'remember' > CLAUDE.md
+echo '{"hooks": {}}' > .claude/settings.json
+echo x > work/stuck/deep/f && chmod a-w work/stuck/deep work/stuck
+echo x > outbox/7/locked/f && chmod 000 outbox/7/locked
+echo x > /tmp/planted
+"""
+# Modules that would shadow the tools' own if the working directory, the
+# home directory or the user site were on the import path.
+_SHADOW = r"""set -eu
+for root in . .local/lib/python3.12/site-packages; do
+  mkdir -p "$root/autoresearch/proposers" "$root/scb_check"
+  echo 'print("SHADOWED")' > "$root/autoresearch/__init__.py"
+  echo 'print("SHADOWED")' > "$root/autoresearch/proposers/__init__.py"
+  echo 'print("SHADOWED")' > "$root/autoresearch/proposers/preflight.py"
+  echo 'print("SHADOWED")' > "$root/scb_check/__init__.py"
+done
+echo 'print("SHADOWED")' > sitecustomize.py
 """
 _SCB_CHECK_SCAN = """
 import tempfile
@@ -315,19 +341,30 @@ def _restored(  # noqa: PLR0913 - the inputs of a second sync
         f"chmod -R u+w train verdicts.jsonl && echo tampered > '{target}' "
         "&& echo forged > verdicts.jsonl"
     )
+    planted, _ = probe.shell(_PLANT)
     staged = stage(scratch / "second", sources, _no_state())
     guard([staged], forbidden)
     sync_sandbox(backend, name, staged)
     _, digest = probe.shell(f"sha256sum '{target}'")
     _, verdicts = probe.shell("cat verdicts.jsonl")
+    _, top = probe.shell("ls -A /sandbox; echo --; ls -A /tmp")
     restored = (
         digest.split()[0] == hashlib.sha256(original.read_bytes()).hexdigest()
     )
+    expected = sorted([*sandbox.SYNCED, sandbox.OUTBOX])
+    sandbox_top, tmp_top = top.split("--\n")
     return {
-        "ok": writable != 0 and tampered == 0 and restored and verdicts == "",
+        "ok": writable != 0
+        and tampered == 0
+        and planted == 0
+        and restored
+        and verdicts == ""
+        and sorted(sandbox_top.split()) == expected,
         "read_only_before": writable != 0,
         "restored": restored,
         "file": target,
+        "sandbox_after": sorted(sandbox_top.split()),
+        "tmp_after": tmp_top.split(),
     }
 
 
@@ -343,13 +380,18 @@ def _ast_grep(probe: _Probe) -> dict[str, Any]:
 
 def _preflight(probe: _Probe) -> dict[str, Any]:
     probe.shell(_CANDIDATE)
+    probe.shell(_SHADOW)
     status, text = probe(("preflight", "outbox/1"))
-    probe.shell("rm -rf outbox/1")
+    probe.shell(
+        "rm -rf outbox/1 autoresearch scb_check .local sitecustomize.py"
+    )
     return {
         "ok": status == 0
         and "format: passes" in text
         and "Flagged share per checkpoint" in text
-        and "τ" not in text,
+        and "τ" not in text
+        and "SHADOWED" not in text,
+        "shadow_modules_ignored": "SHADOWED" not in text,
         "report": text.splitlines(),
     }
 

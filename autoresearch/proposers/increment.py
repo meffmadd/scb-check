@@ -37,6 +37,7 @@ import uuid
 from collections.abc import Callable
 from collections.abc import Iterator
 from collections.abc import Mapping
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import asdict
@@ -48,6 +49,12 @@ from tempfile import TemporaryDirectory
 from typing import Any
 
 from autoresearch.proposers import layout as sandbox
+from autoresearch.proposers.remote import TMP
+from autoresearch.proposers.remote import expected_listing
+from autoresearch.proposers.remote import listing_differences
+from autoresearch.proposers.remote import parse_listing
+from autoresearch.proposers.remote import program
+from autoresearch.proposers.remote import program_name
 from autoresearch.proposers.sandbox import Backend
 from autoresearch.proposers.sandbox import SandboxError
 from autoresearch.proposers.settings import ProposerSettings
@@ -189,9 +196,9 @@ def run_increment(increment: Increment) -> dict[str, Any]:
             summary = _Steps(increment, work, number, progress).run()
             saved.commit(work, number)
         except BaseException:
-            shutil.rmtree(work, ignore_errors=True)
+            remove_tree(work)
             raise
-        shutil.rmtree(summary.pop("attempt"), ignore_errors=True)
+        remove_tree(summary.pop("attempt"))
         return summary
 
 
@@ -281,7 +288,17 @@ class _Steps:
             if not self.backend.exists(name):
                 self.increment.log(f"creating sandbox {name}")
                 self.backend.create(name)
-            sync_sandbox(self.backend, name, folder)
+            try:
+                sync_sandbox(self.backend, name, folder)
+            except Exception as exc:  # noqa: BLE001 - any failure: start over
+                # A sandbox that did not sync is never reused: recreate it
+                # from the saved state, once.
+                self.increment.log(
+                    f"sync of {name} failed ({exc}); recreating it"
+                )
+                self.backend.delete(name)
+                self.backend.create(name)
+                sync_sandbox(self.backend, name, folder)
 
     def proposer_dir(self, proposer: str) -> Path:
         return self.work / "proposers" / proposer
@@ -298,7 +315,7 @@ class _Steps:
 
     def discard_attempt(self) -> None:
         """Delete this increment's streamed transcripts."""
-        shutil.rmtree(self.attempt, ignore_errors=True)
+        remove_tree(self.attempt)
 
     def run_proposer(self, proposer: str) -> _Run:
         guard = TokenGuard(self.increment.token)
@@ -364,7 +381,7 @@ class _Steps:
                 : self.settings.candidates_per_proposer
             ]:
                 name = f"{proposer}-{number}"
-                shutil.copytree(source, candidates / name)
+                copy_plain(source, candidates / name)
                 rule = source / "rule.yml"
                 taken.append(
                     _Taken(
@@ -405,7 +422,7 @@ class _Steps:
         write_bytes(history, old + "".join(lines).encode("utf-8"))
         for proposer, folder in downloads.items():
             target = self.proposer_dir(proposer)
-            shutil.rmtree(target, ignore_errors=True)
+            remove_tree(target)
             target.mkdir(parents=True)
             notes = folder / sandbox.NOTES
             write_bytes(
@@ -414,7 +431,7 @@ class _Steps:
             )
             work = folder / sandbox.WORK
             if work.is_dir():
-                shutil.copytree(work, target / sandbox.WORK)
+                copy_plain(work, target / sandbox.WORK)
             else:
                 (target / sandbox.WORK).mkdir()
         transcripts = self.work / "transcripts" / f"increment-{self.number:04d}"
@@ -473,14 +490,44 @@ class _Taken:
 
 
 def sync_sandbox(backend: Backend, name: str, staged: Path) -> None:
-    """Upload a guarded, staged folder and move it into place; prepare preflight."""
+    """Replace the sandbox's working directory and /tmp with a staged upload.
+
+    Wipes both, uploads, places the upload, and checks that both hold
+    exactly what was uploaded (plus the empty outbox) before preflight
+    builds its stores. Every step runs isolated programs from the host
+    (`remote.py`); raises `SandboxError` when any step fails.
+    """
+    _run_program(backend, name, program("wipe", sandbox.WORKDIR, TMP))
     backend.upload(name, staged)
-    for argv in (("sh", "-c", sandbox.SYNC_SCRIPT), PREPARE):
-        status = backend.run(name, argv)
-        if status != 0:
-            raise SandboxError(
-                f"{argv[0]} in sandbox {name} exited with {status}"
-            )
+    _run_program(
+        backend,
+        name,
+        program(
+            "place",
+            sandbox.WORKDIR,
+            sandbox.INCOMING,
+            sandbox.OUTBOX,
+            ",".join(sandbox.READ_ONLY),
+        ),
+    )
+    found = _run_program(backend, name, program("list", sandbox.WORKDIR, TMP))
+    if differ := listing_differences(
+        expected_listing(staged), parse_listing(found)
+    ):
+        raise SandboxError(
+            f"after the sync, sandbox {name} does not hold exactly the "
+            f"upload; first differences: {', '.join(differ)}"
+        )
+    _run_program(backend, name, PREPARE)
+
+
+def _run_program(backend: Backend, name: str, argv: Sequence[str]) -> str:
+    lines: list[str] = []
+    status = backend.run(name, argv, on_line=lines.append)
+    if status != 0:
+        what = program_name(argv) or argv[0]
+        raise SandboxError(f"{what} in sandbox {name} exited with {status}")
+    return "".join(lines)
 
 
 def proposer_argv(brief: str, model: str, effort: str) -> tuple[str, ...]:
@@ -551,6 +598,33 @@ def sanitize(root: Path) -> None:
                 path.unlink()
                 if name in folders:
                     folders.remove(name)
+
+
+def copy_plain(source: Path, target: Path) -> None:
+    """Copy folders and regular files with default modes; nothing else."""
+    target.mkdir(parents=True)
+    for directory, folders, files in os.walk(source):
+        here = Path(directory)
+        relative = here.relative_to(source)
+        for name in folders:
+            if not (here / name).is_symlink():
+                (target / relative / name).mkdir()
+        for name in files:
+            path = here / name
+            if path.is_file() and not path.is_symlink():
+                shutil.copyfile(path, target / relative / name)
+
+
+def remove_tree(path: Path) -> None:
+    """Delete a tree whatever modes it holds; a missing tree is fine."""
+    if not path.exists() and not path.is_symlink():
+        return
+    if path.is_symlink() or not path.is_dir():
+        path.unlink()
+        return
+    for directory, _, _ in os.walk(path):
+        Path(directory).chmod(0o700)
+    shutil.rmtree(path)
 
 
 def read_progress(generation: Path | None) -> Progress:
@@ -630,7 +704,7 @@ class SavedState:
     def commit(self, work: Path, number: int) -> Path:
         """Make `work` the saved generation: one atomic replacement of the link."""
         final = self.generations / f"{number:04d}"
-        shutil.rmtree(final, ignore_errors=True)
+        remove_tree(final)
         work.rename(final)
         temporary = self.root / f".current-{uuid.uuid4().hex}"
         temporary.symlink_to(Path("generations") / final.name)
@@ -645,7 +719,7 @@ class SavedState:
         if self.generations.is_dir():
             for item in self.generations.iterdir():
                 if item.resolve() != current:
-                    shutil.rmtree(item, ignore_errors=True)
+                    remove_tree(item)
         for item in self.root.glob(".current-*"):
             item.unlink(missing_ok=True)
 

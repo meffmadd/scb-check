@@ -14,9 +14,12 @@ Paths are relative to the sandbox working directory, `WORKDIR`:
 | `work/` | scratch space, kept across increments | yes |
 | `outbox/1` ... `outbox/5` | this increment's candidates | yes |
 
-Read-only paths are replaced at every sync. Notes and scratch space are
-restored from the saved state at every sync, so a recreated sandbox starts
-where the last completed increment left it. The outbox is emptied.
+A sync first deletes everything in the working directory and in /tmp,
+then uploads and places the staged folder, so afterwards both hold exactly
+what the host uploaded (plus the empty outbox), whatever a proposer left
+behind. Notes and scratch space come from the saved state, so a recreated
+sandbox starts where the last completed increment left it. Then preflight
+builds its stores in `PREFLIGHT_CACHE` (see `increment.sync_sandbox`).
 """
 
 from __future__ import annotations
@@ -39,12 +42,3 @@ INCOMING = ".sync"
 COMMANDS = ("ast-grep", "preflight")
 # Where the preflight tool keeps its stores of the visible data.
 PREFLIGHT_CACHE = "/tmp/autoresearch-preflight"  # noqa: S108 - the sandbox's own /tmp
-
-SYNC_SCRIPT = f"""set -eu
-chmod -R u+w {" ".join(READ_ONLY)} 2>/dev/null || true
-rm -rf {" ".join(SYNCED)} {OUTBOX} {PREFLIGHT_CACHE}
-for item in {" ".join(SYNCED)}; do mv "{INCOMING}/$item" "$item"; done
-rm -rf {INCOMING}
-mkdir {OUTBOX}
-chmod -R a-w {" ".join(READ_ONLY)}
-"""

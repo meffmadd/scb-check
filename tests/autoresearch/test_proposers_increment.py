@@ -31,6 +31,8 @@ from autoresearch.proposers.increment import WebAccessError
 from autoresearch.proposers.increment import proposer_argv
 from autoresearch.proposers.increment import run_increment
 from autoresearch.proposers.increment import uses_web
+from autoresearch.proposers.layout import OUTBOX
+from autoresearch.proposers.layout import SYNCED
 from autoresearch.proposers.sandbox import OpenShell
 from autoresearch.proposers.sandbox import SandboxError
 from autoresearch.proposers.sandbox import host_environment
@@ -643,3 +645,78 @@ def test_reading_about_web_tools_is_not_web_access() -> None:
     )
 
     assert uses_web(line) is False
+
+
+def test_a_sync_leaves_exactly_the_upload_whatever_a_proposer_left(
+    world: World,
+) -> None:
+    """A sync leaves exactly the upload, whatever a proposer left."""
+
+    def planter(workdir: Path, token: str, emit: Callable[[str], None]) -> int:  # noqa: ARG001
+        plants = {
+            ".sync/train/mvvault/glm/checkpoint_1/evil.py": "x = 1\n",
+            "CLAUDE.md": "remember this\n",
+            ".claude/settings.json": '{"hooks": {}}\n',
+            "autoresearch/proposers/preflight.py": "print('pwned')\n",
+            ".local/lib/python3.12/site-packages/evil.pth": "import os\n",
+            "work/stuck/deep/file.txt": "x\n",
+            ".cache/locked/file.txt": "x\n",
+        }
+        for relative, text in plants.items():
+            (workdir / relative).parent.mkdir(parents=True, exist_ok=True)
+            (workdir / relative).write_text(text)
+        (workdir / "work" / "stuck").chmod(0o555)
+        (workdir / "work" / "stuck" / "deep").chmod(0o555)
+        (workdir / ".cache" / "locked").chmod(0o000)
+        (workdir / "train").chmod(0o755)
+        (workdir.parent / "tmp" / "agent-home").mkdir()
+        (workdir.parent / "tmp" / "agent-home" / "memory.md").write_text("x")
+        return 0
+
+    world.sandboxes.proposers = {"p1": planter}
+    run_increment(world.increment())
+    world.sandboxes.proposers = {}
+
+    run_increment(world.increment())
+
+    sandbox = world.sandbox("p1")
+    assert sorted(p.name for p in sandbox.iterdir()) == sorted(
+        [*SYNCED, OUTBOX]
+    )
+    assert not list(world.sandboxes.tmp(world.settings.sandbox("p1")).iterdir())
+    assert not list(sandbox.rglob("evil*"))
+    # Scratch space is kept, as the host saved it: with ordinary modes.
+    kept = sandbox / "work" / "stuck" / "deep" / "file.txt"
+    assert kept.read_text() == "x\n"
+    assert os.access(kept.parent, os.W_OK)
+    assert world.sandboxes.created.count(world.settings.sandbox("p1")) == 1
+
+
+def test_a_sandbox_whose_sync_fails_is_recreated_from_the_saved_state(
+    world: World,
+) -> None:
+    """A sandbox whose sync fails is recreated from the saved state."""
+    world.sandboxes.proposers = {"p1": writes("auto-a", notes="kept")}
+    run_increment(world.increment())
+    world.sandboxes.proposers = {}
+    world.sandboxes.fail_once["place"] = SandboxError("place failed")
+
+    run_increment(world.increment())
+
+    assert world.sandboxes.created.count(world.settings.sandbox("p1")) == 2
+    assert (world.sandbox("p1") / "notes.md").read_text() == "kept"
+
+
+def test_a_sandbox_that_cannot_be_synced_stops_the_increment(
+    world: World,
+) -> None:
+    """A sandbox that cannot be synced stops the increment."""
+    run_increment(world.increment())
+    before = tree_digest(world.root / "state" / "current")
+    world.sandboxes.failures["list"] = SandboxError("list failed")
+
+    with pytest.raises(SandboxError):
+        run_increment(world.increment())
+
+    assert tree_digest(world.root / "state" / "current") == before
+    assert world.sandboxes.created.count(world.settings.sandbox("p1")) == 2

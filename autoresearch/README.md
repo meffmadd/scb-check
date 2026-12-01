@@ -529,9 +529,19 @@ layout, a contract with the brief:
 | `work/` | scratch space, kept across increments | yes |
 | `outbox/1` ... `outbox/5` | this increment's candidates | yes |
 
-Every sync replaces all of these from the host: read-only paths from their
-sources (and makes them read-only), `notes.md` and `work/` from the saved
-state, and an empty outbox. Uploads are assembled from an explicit
+Every sync replaces everything in `/sandbox` and `/tmp`: it deletes all
+entries in both, whatever permissions a proposer set (so a pre-made
+`.sync`, `CLAUDE.md`, `.claude/`, planted Python packages or a previous
+run's home directory never survive), uploads, moves the upload into place
+(read-only paths from their sources, made read-only; `notes.md` and `work/`
+from the saved state; an empty outbox), and then checks that both hold
+exactly what was uploaded, file by file. Only then does preflight build its
+stores in `/tmp`. A sandbox whose sync fails is deleted and recreated from
+the saved state once; if that fails too, the increment stops. The host's
+steps inside the sandbox are short Python programs it sends
+([`proposers/remote.py`](proposers/remote.py)), run as `python3 -I` from the
+read-only image, so nothing a proposer wrote is imported or executed by
+them, and the preflight tool runs isolated too. Uploads are assembled from an explicit
 allowlist (the train and visible role manifests, the bundled rules, the
 documentation, the saved state). Before anything is uploaded, the guard
 refuses the whole upload if any file's SHA-256 equals a Python content of
