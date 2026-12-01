@@ -28,6 +28,7 @@ from autoresearch.proposers.cli import run_increments
 from autoresearch.proposers.increment import EXIT_CAP
 from autoresearch.proposers.increment import EXIT_LIMIT
 from autoresearch.proposers.increment import CapReachedError
+from autoresearch.proposers.increment import CorruptStateError
 from autoresearch.proposers.increment import LimitReachedError
 from autoresearch.proposers.increment import RunRecordError
 from autoresearch.proposers.increment import SavedState
@@ -35,6 +36,7 @@ from autoresearch.proposers.increment import WebAccessError
 from autoresearch.proposers.increment import proposer_argv
 from autoresearch.proposers.increment import run_increment
 from autoresearch.proposers.increment import uses_web
+from autoresearch.proposers.increment import validate_generation
 from autoresearch.proposers.layout import LIMITS
 from autoresearch.proposers.layout import OUTBOX
 from autoresearch.proposers.layout import SYNCED
@@ -999,3 +1001,40 @@ def test_a_run_whose_processes_survive_loses_its_sandbox_and_contributes_nothing
     world.sandboxes.proposers = {}
     run_increment(world.increment())
     assert world.sandboxes.created.count(name) == 2
+
+
+def _generations(world: World) -> list[str]:
+    return sorted(
+        p.name for p in (world.root / "state" / "generations").iterdir()
+    )
+
+
+def test_the_previous_generation_is_kept_until_the_next_one_is_validated(
+    world: World,
+) -> None:
+    """The previous generation is kept until the next one is validated."""
+    for _ in range(3):
+        world.sandboxes.proposers = {"p1": writes("auto-a")}
+        run_increment(world.increment())
+
+    assert _generations(world) == ["0002", "0003"]
+    assert validate_generation(_saved(world)) == []
+
+
+def test_a_damaged_saved_generation_stops_the_next_increment(
+    world: World,
+) -> None:
+    """A damaged saved generation stops the next increment."""
+    world.sandboxes.proposers = {"p1": writes("auto-a")}
+    run_increment(world.increment())
+    world.sandboxes.proposers = {"p1": writes("auto-b")}
+    run_increment(world.increment())
+    history = _saved(world) / "history.jsonl"
+    history.write_bytes(history.read_bytes()[:10])
+    before = tree_digest(world.root / "state")
+
+    with pytest.raises(CorruptStateError, match="0001"):
+        run_increment(world.increment())
+
+    assert _generations(world) == ["0001", "0002"]
+    assert tree_digest(world.root / "state") == before

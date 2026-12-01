@@ -797,26 +797,68 @@ class SavedState:
         return work
 
     def commit(self, work: Path, number: int) -> Path:
-        """Make `work` the saved generation: one atomic replacement of the link."""
+        """Make `work` the saved generation: flushed, then one atomic switch.
+
+        A manifest of every file's digest is written into the generation,
+        every file and folder of it is flushed to disk, and only then is it
+        renamed and the `current` link replaced. The previous generation is
+        kept until the next increment has validated this one.
+        """
+        write_json(work / MANIFEST, _manifest(work))
+        _fsync_tree(work)
         final = self.generations / f"{number:04d}"
         remove_tree(final)
         work.rename(final)
+        _fsync_directory(self.generations)
         temporary = self.root / f".current-{uuid.uuid4().hex}"
         temporary.symlink_to(Path("generations") / final.name)
         temporary.replace(self.link)
         _fsync_directory(self.root)
-        self.recover()
+        self._prune(keep={final, self._previous(final)})
         return final
 
     def recover(self) -> None:
-        """Delete every generation that is not the saved one."""
+        """Validate the saved generation, then delete every other one.
+
+        Leftovers of an interrupted increment are deleted first. If the
+        saved generation does not match its manifest (a crash lost part of
+        it), nothing else is deleted and `CorruptStateError` names the
+        previous generation, which is still there.
+        """
         current = self.current()
-        if self.generations.is_dir():
-            for item in self.generations.iterdir():
-                if item.resolve() != current:
-                    remove_tree(item)
+        self._prune(keep={current, self._previous(current)})
         for item in self.root.glob(".current-*"):
             item.unlink(missing_ok=True)
+        if current is None:
+            return
+        if problems := validate_generation(current):
+            previous = self._previous(current)
+            raise CorruptStateError(
+                f"the saved generation {current} does not match its "
+                f"manifest ({', '.join(problems[:5])}); the previous one is "
+                f"{previous}. Point {self.link} at it to continue from there."
+            )
+        self._prune(keep={current})
+
+    def _previous(self, generation: Path | None) -> Path | None:
+        """The newest generation older than `generation`, if any."""
+        if generation is None or not self.generations.is_dir():
+            return None
+        older = sorted(
+            item
+            for item in self.generations.iterdir()
+            if not item.name.startswith(".") and item.name < generation.name
+        )
+        return older[-1] if older else None
+
+    def _prune(self, keep: set[Path | None]) -> None:
+        """Delete generations not in `keep`."""
+        if not self.generations.is_dir():
+            return
+        kept = {path.resolve() for path in keep if path is not None}
+        for item in self.generations.iterdir():
+            if item.resolve() not in kept:
+                remove_tree(item)
 
     @contextmanager
     def exclusive(self) -> Iterator[None]:
@@ -833,6 +875,53 @@ class SavedState:
                 yield
             finally:
                 fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+MANIFEST = "manifest.json"
+
+
+class CorruptStateError(RuntimeError):
+    """The saved generation does not match its manifest."""
+
+
+def _manifest(generation: Path) -> dict[str, str]:
+    """SHA-256 of every file of a generation, by relative path."""
+    return {
+        path.relative_to(generation).as_posix(): hashlib.sha256(
+            path.read_bytes()
+        ).hexdigest()
+        for path in sorted(generation.rglob("*"))
+        if path.is_file() and path.name != MANIFEST
+    }
+
+
+def validate_generation(generation: Path) -> list[str]:
+    """What differs between a generation and its manifest (empty: valid)."""
+    manifest = generation / MANIFEST
+    if not manifest.is_file():
+        return [f"no {MANIFEST}"]
+    try:
+        expected = json.loads(manifest.read_text("utf-8"))
+    except (OSError, ValueError):
+        return [f"unreadable {MANIFEST}"]
+    found = _manifest(generation)
+    return sorted(
+        path
+        for path in {*expected, *found}
+        if expected.get(path) != found.get(path)
+    )
+
+
+def _fsync_tree(root: Path) -> None:
+    """Flush every file and folder below `root`, folders after their content."""
+    for directory, _, files in os.walk(root, topdown=False):
+        for name in files:
+            descriptor = os.open(Path(directory) / name, os.O_RDONLY)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+        _fsync_directory(Path(directory))
 
 
 def _fsync_directory(path: Path) -> None:

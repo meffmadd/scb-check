@@ -217,7 +217,10 @@ class FakeSandboxes:
         self.unstoppable.discard(name)
         workdir = self.sandboxes.pop(name, None)
         if workdir is not None:
-            subprocess.run(["chmod", "-R", "u+rwx", str(workdir.parent)], check=False)  # noqa: S603, S607 - test cleanup
+            subprocess.run(  # noqa: S603 - test cleanup
+                ["chmod", "-R", "u+rwx", str(workdir.parent)],  # noqa: S607
+                check=False,
+            )
             shutil.rmtree(workdir.parent)
 
     def image_id(self) -> str:  # noqa: D102 - see Backend

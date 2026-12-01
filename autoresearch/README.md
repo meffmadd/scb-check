@@ -490,7 +490,8 @@ The default state is `autoresearch/out/proposers`:
 
 ```
 current -> generations/NNNN    the saved state
-generations/NNNN/
+generations/NNNN/              the current and, until it is validated, the previous one
+  manifest.json                SHA-256 of every file, checked by the next increment
   run.json                     image ID, Claude Code version, scb-check commit,
                                model, effort, digests of proposers.toml,
                                config.toml, splits.toml and the brief
@@ -506,6 +507,12 @@ attempts/                      transcripts of increments that did not finish
 An increment works on a copy of the current generation and switches the
 `current` link only after the round and every other step have completed, so
 an interruption or failure at any point leaves the saved state byte-identical.
+Before the switch, the new generation gets a `manifest.json` (SHA-256 of
+every file) and every file and folder of it is flushed to disk. The
+previous generation is kept until the next increment has checked the
+current one against its manifest; if that check fails (a crash lost part
+of it), the increment stops, deletes nothing and names the previous
+generation, to which `current` can be pointed by hand.
 The run record is written by the first increment; a later increment refuses
 to run when the image, versions, model, effort or any of those files differ.
 The final evaluation, run once by the experimenter, reads the evaluation
