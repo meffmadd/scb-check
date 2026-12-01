@@ -6,6 +6,11 @@
       verdicts/round-NNNN.json  candidate names and verdicts, no numbers
       final/                    the final report
 
+A round commits by appending its ledger records in one atomic replacement.
+Accepted rules are staged under `rules/.staged-<digest>/` before that and
+published under their ids after it; `recover` finishes or discards whatever
+an interruption left, and rewrites a missing verdict file from the ledger.
+
 The default is `autoresearch/out/state` (gitignored). A throwaway state, such
 as a demonstration, must use a different directory.
 """
@@ -18,6 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from autoresearch.scorer.ledger import Ledger
+from autoresearch.scorer.store import write_json
 from autoresearch.scorer.submissions import NEGATIVE
 from autoresearch.scorer.submissions import POSITIVE
 from autoresearch.scorer.submissions import RULE_FILE
@@ -25,6 +31,7 @@ from autoresearch.scorer.submissions import Submission
 from autoresearch.scorer.submissions import is_safe_rule_id
 
 DEFAULT_STATE = Path("autoresearch/out/state")
+_STAGED = ".staged-"
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,8 +94,16 @@ class ExperimentState:
             )
         return tuple(rules)
 
-    def add_accepted(self, submission: Submission) -> None:
-        """Copy an accepted candidate's rule and fixtures under its rule id."""
+    def verdict_file(self, number: int) -> Path:
+        """The verdict file of round `number`."""
+        return self.verdicts_dir / f"round-{number:04d}.json"
+
+    def stage_accepted(self, submission: Submission) -> None:
+        """Copy an accepted candidate's rule and fixtures into a staging folder.
+
+        The folder is published under the rule id by `recover` once the
+        ledger records the acceptance, and discarded otherwise.
+        """
         if submission.rule_id is None or not is_safe_rule_id(
             submission.rule_id
         ):
@@ -96,8 +111,7 @@ class ExperimentState:
                 f"{submission.name}: rule id {submission.rule_id!r} is not a "
                 "safe folder name"
             )
-        target = self.rules_dir / submission.rule_id
-        staging = self.rules_dir / f".{submission.rule_id}.tmp"
+        staging = self.rules_dir / f"{_STAGED}{submission.digest}"
         shutil.rmtree(staging, ignore_errors=True)
         staging.mkdir(parents=True)
         shutil.copyfile(submission.rule_file, staging / RULE_FILE)
@@ -105,4 +119,31 @@ class ExperimentState:
             (staging / fixtures).mkdir()
             for path in sorted((submission.folder / fixtures).glob("*.py")):
                 shutil.copyfile(path, staging / fixtures / path.name)
-        staging.rename(target)
+
+    def recover(self) -> None:
+        """Finish what a committed round left undone; discard the rest.
+
+        Staged rules whose content the ledger accepted are renamed to their
+        id; other staged folders are deleted. Every round in the ledger gets
+        its verdict file. Safe to run at any time.
+        """
+        accepted = self.ledger.accepted()
+        if self.rules_dir.is_dir():
+            for staging in sorted(self.rules_dir.glob(f"{_STAGED}*")):
+                digest = staging.name.removeprefix(_STAGED)
+                target = self.rules_dir / accepted.get(digest, "")
+                if digest in accepted and not target.exists():
+                    staging.rename(target)
+                else:
+                    shutil.rmtree(staging)
+        for record in self.ledger.records():
+            if record["kind"] == "round":
+                path = self.verdict_file(record["round"])
+                if not path.is_file():
+                    write_json(
+                        path,
+                        [
+                            {"candidate": name, "verdict": value}
+                            for name, value in record["verdicts"].items()
+                        ],
+                    )

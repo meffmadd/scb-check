@@ -67,6 +67,7 @@ def run_final(
     """Score the frozen auto set once on test and the final clean projects."""
     ledger = state.ledger
     ledger.refuse_after_final("final evaluation")
+    state.recover()
     accepted = state.accepted_rules()
     if not accepted:
         raise ValueError("no accepted auto rules; nothing to evaluate")

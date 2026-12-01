@@ -232,7 +232,7 @@ def test_an_unsafe_rule_id_is_never_used_as_a_folder(tmp_path: Path) -> None:
     state = ExperimentState(tmp_path / "state")
 
     with pytest.raises(ValueError, match="safe folder name"):
-        state.add_accepted(
+        state.stage_accepted(
             replace(read_submission(folder), rule_id="auto-../../escaped")
         )
 

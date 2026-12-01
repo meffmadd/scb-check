@@ -10,9 +10,12 @@
    where they fire, highest first (ties by digest), and run through the
    scored gates in that order, so `novelty` sees rules accepted earlier in
    the same round.
-5. Accepted rules are copied into the state; the ledger gets one record per
-   format rejection, one per evaluation and one for the round; the round's
-   verdict file names each candidate with `accepted` or a gate name.
+5. Accepted rules are staged in the state; the ledger gets one record per
+   format rejection, one per evaluation and one for the round, appended at
+   once (the commit point); then the staged rules are published and the
+   round's verdict file names each candidate with `accepted` or a gate name.
+   An interrupted round is either fully recorded or not at all, and the
+   next round starts by finishing or discarding what it left.
 
 The verdicts depend only on the candidates' contents, the stores, the
 accepted set and the settings, not on the order of folders on disk.
@@ -45,7 +48,6 @@ from autoresearch.scorer.state import AcceptedRule
 from autoresearch.scorer.state import ExperimentState
 from autoresearch.scorer.store import Corpus
 from autoresearch.scorer.store import store_spent
-from autoresearch.scorer.store import write_json
 from autoresearch.scorer.submissions import Submission
 from autoresearch.scorer.submissions import format_problems
 from autoresearch.scorer.submissions import read_submission
@@ -90,6 +92,7 @@ def run_round(
     validation = open_role(layout, "validation")
     gate = open_role(layout, "gate")
     require_ast_grep(validation.store.canary_dir)
+    state.recover()
     accepted = state.accepted_rules()
     work = _Round(state, settings, validation)
     fresh = work.answer_known(_read_candidates(candidates_dir))
@@ -100,7 +103,7 @@ def run_round(
         _merge(well_formed, validation, settings), gate, accepted
     )
     for submission in newly_accepted:
-        state.add_accepted(submission)
+        state.stage_accepted(submission)
     return work.finish(len(accepted) + len(newly_accepted))
 
 
@@ -253,15 +256,11 @@ class _Round:
                 "accepted_total": accepted_total,
             }
         )
+        # The commit point: before it the round left nothing, after it
+        # `recover` publishes the staged rules and writes the verdict file.
         self.state.ledger.append(self.records)
-        verdict_file = self.state.verdicts_dir / f"round-{self.number:04d}.json"
-        write_json(
-            verdict_file,
-            [
-                {"candidate": name, "verdict": value}
-                for name, value in ordered.items()
-            ],
-        )
+        self.state.recover()
+        verdict_file = self.state.verdict_file(self.number)
         return {
             "round": self.number,
             "verdicts": ordered,

@@ -11,6 +11,7 @@ from experiment_support import candidate
 from scorer_support import RULE_A
 
 from autoresearch.scorer.ledger import ACCEPTED
+from autoresearch.scorer.ledger import Ledger
 from autoresearch.scorer.state import ExperimentState
 
 
@@ -292,3 +293,64 @@ def test_a_native_rule_id_cannot_be_reused(run: Run) -> None:
     run.add("native", RULE_A)
 
     assert run.round()["verdicts"] == {"native": "format"}
+
+
+class _Interrupted(BaseException):
+    """Stands in for a kill or Ctrl-C."""
+
+
+def _interrupted_round(run: Run, *, after_commit: bool) -> None:
+    """Run a round that is killed just before or just after its commit."""
+    original = Ledger.append
+
+    def append(self: Ledger, records: list[dict[str, object]]) -> None:
+        if after_commit:
+            original(self, records)
+        raise _Interrupted
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(Ledger, "append", append)
+        with pytest.raises(_Interrupted):
+            run.round()
+
+
+def test_a_round_interrupted_before_its_commit_leaves_nothing(
+    run: Run,
+) -> None:
+    """A round interrupted before its commit leaves nothing."""
+    run.add("good", "auto-good")
+    _interrupted_round(run, after_commit=False)
+
+    result = run.round()
+
+    assert result["round"] == 1
+    assert result["verdicts"] == {"good": ACCEPTED}
+    assert result["answered_from_ledger"] == []
+    assert [rule.rule_id for rule in run.state.accepted_rules()] == [
+        "auto-good"
+    ]
+    assert sorted(p.name for p in run.state.rules_dir.iterdir()) == [
+        "auto-good"
+    ]
+
+
+def test_a_round_interrupted_after_its_commit_is_completed_by_the_next(
+    run: Run,
+) -> None:
+    """A round interrupted after its commit is completed by the next."""
+    run.add("good", "auto-good")
+    _interrupted_round(run, after_commit=True)
+    shutil.rmtree(run.candidates)
+    run.add("other", "auto-other")
+
+    result = run.round()
+
+    assert result["round"] == 2
+    assert result["verdicts"] == {"other": ACCEPTED}
+    assert result["accepted"] == ["auto-good", "auto-other"]
+    first = json.loads(run.state.verdict_file(1).read_text("utf-8"))
+    assert first == [{"candidate": "good", "verdict": ACCEPTED}]
+    assert sorted(p.name for p in run.state.rules_dir.iterdir()) == [
+        "auto-good",
+        "auto-other",
+    ]

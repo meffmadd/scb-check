@@ -228,6 +228,13 @@ The round writes:
   one `round` record. The command prints the total of distinct rule
   contents evaluated, for a caller's budget.
 
+A round is all or nothing. Its ledger records are appended in one atomic
+file replacement, the commit point. Accepted rules are staged under
+`rules/.staged-<digest>/` before it and renamed to their ids after it, and
+the verdict file is written after it. The next round (or `final`) first
+finishes a committed round's renames and verdict file and discards the
+staging of an uncommitted one, so an interrupted round needs no repair.
+
 A demonstration or trial must use its own `--state` directory, never the
 real experiment's.
 

@@ -22,6 +22,7 @@ import os
 from collections.abc import Mapping
 from collections.abc import Sequence
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 ACCEPTED = "accepted"
@@ -50,13 +51,36 @@ class Ledger:
         )
 
     def append(self, records: Sequence[Mapping[str, Any]]) -> None:
-        """Append records and flush them to disk."""
+        """Append records all at once, or not at all.
+
+        The new ledger is written to a temporary sibling, flushed and renamed
+        over the old one, so an interruption leaves either every record or
+        none of them, never a partial line.
+        """
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.path.open("a", encoding="utf-8") as stream:
-            for record in records:
-                stream.write(json.dumps(record, sort_keys=True) + "\n")
+        old = self.path.read_bytes() if self.path.is_file() else b""
+        new = "".join(
+            json.dumps(record, sort_keys=True) + "\n" for record in records
+        ).encode("utf-8")
+        with NamedTemporaryFile(
+            dir=self.path.parent,
+            prefix=f".{self.path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as stream:
+            stream.write(old + new)
             stream.flush()
             os.fsync(stream.fileno())
+            temporary = Path(stream.name)
+        try:
+            temporary.replace(self.path)
+        finally:
+            temporary.unlink(missing_ok=True)
+        directory = os.open(self.path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
 
     def final_started(self) -> bool:
         """Whether a final evaluation has started (the test lock)."""
