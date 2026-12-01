@@ -74,6 +74,16 @@ def run_final(
     split_file: Path = DEFAULT_SPLIT_FILE,
 ) -> dict[str, Any]:
     """Score the frozen auto set once on test and the final clean projects."""
+    with state.exclusive("final evaluation"):
+        return _run_final(layout, state, settings, split_file)
+
+
+def _run_final(
+    layout: DataLayout,
+    state: ExperimentState,
+    settings: Settings,
+    split_file: Path,
+) -> dict[str, Any]:
     ledger = state.ledger
     ledger.refuse_after_final("final evaluation")
     binding = current_binding(layout, settings, split_file)

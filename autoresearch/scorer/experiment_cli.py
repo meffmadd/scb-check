@@ -40,6 +40,7 @@ from autoresearch.scorer.splits import write_benchmark
 from autoresearch.scorer.splits import write_clean
 from autoresearch.scorer.state import DEFAULT_STATE
 from autoresearch.scorer.state import ExperimentState
+from autoresearch.scorer.state import StateBusyError
 from scb_check.config import load_config
 from scb_check.logging import configure_logging
 
@@ -226,6 +227,7 @@ def _guard[T](action: Callable[[], T]) -> T:
         ValueError,
         AstGrepUnavailableError,
         FinalLockError,
+        StateBusyError,
     ) as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code=2) from exc

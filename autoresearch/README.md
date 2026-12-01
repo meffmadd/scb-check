@@ -209,7 +209,11 @@ uv run python -m autoresearch.scorer round CANDIDATES_DIR --state autoresearch/o
    not final, because a resubmission can fix the folder without changing
    the rule; making it final would make the verdict depend on when or
    beside what the rule was submitted. No format rejection counts as an
-   evaluation.
+   evaluation. A folder holding a symbolic link anywhere is rejected, and
+   nothing is read through the link. A rule that passes its fixtures but
+   makes ast-grep fail on validation or gate files gets a final `format`
+   instead of aborting the round (if ast-grep itself stopped working, the
+   round stops).
 3. Rule contents that flag identical validation lines are merged and share
    one evaluation and verdict. Contents that flag no validation line are
    never merged.
@@ -242,7 +246,8 @@ The round writes:
   one `round` record. The command prints the total of distinct rule
   contents evaluated, for a caller's budget.
 
-A round is all or nothing. Its ledger records are appended in one atomic
+Only one round or final evaluation uses a state at a time; another one
+fails at once. A round is all or nothing. Its ledger records are appended in one atomic
 file replacement, the commit point. Accepted rules are staged under
 `rules/.staged-<digest>/` before it and renamed to their ids after it, and
 the verdict file is written after it. The next round (or `final`) first

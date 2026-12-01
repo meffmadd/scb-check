@@ -33,6 +33,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from autoresearch.scorer.astgrep import AstGrepUnavailableError
 from autoresearch.scorer.astgrep import require_ast_grep
 from autoresearch.scorer.binding import current_binding
 from autoresearch.scorer.binding import require_binding
@@ -91,6 +92,17 @@ def run_round(
     split_file: Path = DEFAULT_SPLIT_FILE,
 ) -> dict[str, Any]:
     """Evaluate every candidate folder in `candidates_dir`; see the module doc."""
+    with state.exclusive("round"):
+        return _run_round(candidates_dir, layout, state, settings, split_file)
+
+
+def _run_round(
+    candidates_dir: Path,
+    layout: DataLayout,
+    state: ExperimentState,
+    settings: Settings,
+    split_file: Path,
+) -> dict[str, Any]:
     state.ledger.refuse_after_final("round")
     binding = current_binding(layout, settings, split_file)
     require_binding(state.ledger.records(), binding)
@@ -110,8 +122,9 @@ def run_round(
     well_formed = work.check_formats(
         fresh, _taken_ids(fresh, validation.native_rule_ids, accepted)
     )
+    scannable = work.scan_round_data(well_formed, gate)
     newly_accepted = work.run_gates(
-        _merge(well_formed, validation, settings), gate, accepted
+        _merge(scannable, validation, settings), gate, accepted
     )
     for submission in newly_accepted:
         state.stage_accepted(submission)
@@ -208,6 +221,40 @@ class _Round:
             if passing:
                 well_formed.append(passing)
         return well_formed
+
+    def scan_round_data(
+        self, well_formed: list[list[Submission]], gate: Corpus
+    ) -> list[list[Submission]]:
+        """Scan validation and gate data; a rule ast-grep fails on is `format`.
+
+        A rule can pass its fixtures and still make ast-grep fail on some
+        file. Such a rule gets a final `format` rejection instead of aborting
+        the round, unless ast-grep itself stopped working, which raises.
+        """
+        scannable = []
+        for members in well_formed:
+            rule_file = members[0].rule_file
+            try:
+                rule_lines(self.validation, rule_file)
+                rule_lines(gate, rule_file)
+            except AstGrepUnavailableError:
+                require_ast_grep(self.validation.store.canary_dir)
+                self.records.append(
+                    {
+                        **self.common,
+                        "kind": "format",
+                        "digest": members[0].digest,
+                        "candidates": sorted(m.name for m in members),
+                        "problems": ["ast-grep failed on the round's data"],
+                        "final": True,
+                        "verdict": FORMAT,
+                    }
+                )
+                for member in members:
+                    self.verdicts[member.name] = FORMAT
+                continue
+            scannable.append(members)
+        return scannable
 
     def run_gates(
         self,

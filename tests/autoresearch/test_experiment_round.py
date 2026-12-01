@@ -12,6 +12,7 @@ from experiment_support import build_experiment
 from experiment_support import candidate
 from experiment_support import write_settings
 from scorer_support import RULE_A
+from scorer_support import Fakes
 
 from autoresearch.scorer.binding import BindingError
 from autoresearch.scorer.ledger import ACCEPTED
@@ -20,7 +21,9 @@ from autoresearch.scorer.roles import ROLES
 from autoresearch.scorer.roles import DataLayout
 from autoresearch.scorer.rounds import run_round
 from autoresearch.scorer.state import ExperimentState
+from autoresearch.scorer.state import StateBusyError
 from autoresearch.scorer.store import StoreError
+from scb_check.models import AstGrepHit
 
 
 @pytest.mark.parametrize(
@@ -497,3 +500,64 @@ def test_a_round_refuses_changed_thresholds_split_or_stores(
             run.candidates, experiment.layout, run.state, settings, split_file
         )
     assert len(run.records("round")) == 1
+
+
+def test_a_rule_that_breaks_ast_grep_on_round_data_is_rejected_as_format(
+    run: Run, fakes: Fakes
+) -> None:
+    """A rule that breaks ast-grep on round data is rejected as format."""
+
+    def crashes_on_store_files(
+        files: tuple[Path, ...], rules_path: Path
+    ) -> tuple[AstGrepHit, ...]:
+        if "auto-crashy" in rules_path.read_text("utf-8") and any(
+            file.parent.name == "contents" for file in files
+        ):
+            return ()
+        return fakes.scorer(files, rules_path)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(
+            "autoresearch.scorer.astgrep.run_sg", crashes_on_store_files
+        )
+        run.add("crashy", "auto-crashy")
+        run.add("good", "auto-good")
+
+        result = run.round()
+
+    assert result["verdicts"] == {"crashy": "format", "good": ACCEPTED}
+    (record,) = run.records("format")
+    assert record["final"] is True
+
+
+def test_a_round_does_not_start_while_another_holds_the_state(
+    run: Run,
+) -> None:
+    """A round does not start while another holds the state."""
+    run.add("good", "auto-good")
+
+    with run.state.exclusive("test"), pytest.raises(StateBusyError):
+        run.round()
+    assert run.state.ledger.records() == ()
+
+
+@pytest.mark.parametrize("link", ["rule", "fixture", "folder"])
+def test_a_candidate_with_a_symbolic_link_is_rejected_as_format(
+    run: Run, tmp_path: Path, link: str
+) -> None:
+    """A candidate with a symbolic link is rejected as format."""
+    outside = candidate(tmp_path / "outside", "real", "auto-good")
+    if link == "folder":
+        run.candidates.mkdir()
+        (run.candidates / "linked").symlink_to(outside)
+    else:
+        folder = run.add("linked", "auto-good")
+        target = folder / ("rule.yaml" if link == "rule" else "positive/p0.py")
+        source = outside / ("rule.yaml" if link == "rule" else "positive/p0.py")
+        target.unlink()
+        target.symlink_to(source)
+
+    result = run.round()
+
+    assert result["verdicts"] == {"linked": "format"}
+    assert not run.state.rules_dir.exists()

@@ -17,8 +17,11 @@ as a demonstration, must use a different directory.
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import shutil
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -147,3 +150,24 @@ class ExperimentState:
                             for name, value in record["verdicts"].items()
                         ],
                     )
+
+    @contextmanager
+    def exclusive(self, action: str) -> Iterator[None]:
+        """Hold the state's lock: one round or final at a time."""
+        self.root.mkdir(parents=True, exist_ok=True)
+        with (self.root / ".state.lock").open("a") as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise StateBusyError(
+                    f"another round or final evaluation is using {self.root}; "
+                    f"the {action} did not start"
+                ) from exc
+            try:
+                yield
+            finally:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+class StateBusyError(RuntimeError):
+    """Raised when another round or final evaluation holds the state."""

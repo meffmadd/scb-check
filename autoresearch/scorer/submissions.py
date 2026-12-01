@@ -53,13 +53,19 @@ class Submission:
 
 
 def read_submission(folder: Path) -> Submission:
-    """Read a candidate folder; a missing or unreadable rule leaves text `None`."""
+    """Read a candidate folder; a missing, unreadable or linked rule leaves text `None`.
+
+    Nothing is read through a symbolic link: `format` rejects any link.
+    """
+    folder = folder.absolute()
     path = folder / RULE_FILE
+    if folder.is_symlink() or path.is_symlink():
+        return Submission(folder.name, folder, None, None, None)
     try:
         data = path.read_bytes()
         text = data.decode("utf-8")
     except (OSError, UnicodeDecodeError):
-        return Submission(folder.name, folder.resolve(), None, None, None)
+        return Submission(folder.name, folder, None, None, None)
     rule_id = None
     try:
         documents = rule_documents(text)
@@ -69,7 +75,7 @@ def read_submission(folder: Path) -> Submission:
         rule_id = documents[0]["id"]
     return Submission(
         folder.name,
-        folder.resolve(),
+        folder,
         text,
         hashlib.sha256(data).hexdigest(),
         rule_id,
@@ -138,6 +144,10 @@ def check_format(
     Ids are compared without regard to case. The fixtures are scanned only
     when everything else passes.
     """
+    if links := _symlinks(submission.folder):
+        return FormatCheck(
+            (), (f"symbolic links are not allowed: {', '.join(links)}",)
+        )
     if submission.text is None:
         # No content to be final about.
         return FormatCheck((), (f"missing or unreadable {RULE_FILE}",))
@@ -196,6 +206,17 @@ def _rule_problems(text: str, max_rule_lines: int) -> tuple[str, ...]:
     if "severity" in rule and rule["severity"] not in _SEVERITIES:
         problems.append(f"severity must be one of {sorted(_SEVERITIES)!r}")
     return tuple(problems)
+
+
+def _symlinks(folder: Path) -> list[str]:
+    """Symbolic links at or below `folder`, relative to its parent."""
+    if folder.is_symlink():
+        return [folder.name]
+    return sorted(
+        path.relative_to(folder.parent).as_posix()
+        for path in folder.rglob("*")
+        if path.is_symlink()
+    )
 
 
 def _fixtures(directory: Path) -> tuple[Path, ...]:
