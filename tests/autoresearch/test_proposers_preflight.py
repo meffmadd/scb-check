@@ -19,14 +19,6 @@ from autoresearch.proposers.increment import run_increment
 from autoresearch.proposers.preflight import main
 from autoresearch.proposers.preflight import report
 
-DOCKERFILE = (
-    Path(__file__).resolve().parents[2]
-    / "autoresearch"
-    / "proposers"
-    / "image"
-    / "Dockerfile"
-)
-
 
 def _source(*hits: tuple[str, ...]) -> str:
     """Ten lines; line i carries the markers in hits[i]."""
@@ -168,11 +160,13 @@ def test_every_path_the_brief_names_exists_in_a_freshly_synced_sandbox(
         world.sandboxes.delete(name)
 
 
-def test_every_command_the_brief_names_is_provided_by_the_image() -> None:
-    """Every command the brief names is provided by the image."""
-    brief = BRIEF.read_text("utf-8")
-    dockerfile = DOCKERFILE.read_text("utf-8")
+def test_the_commands_the_brief_names_are_the_layouts_commands() -> None:
+    """The commands the brief names are the layout's commands.
 
-    for command in sandbox.COMMANDS:
-        assert f"`{command}" in brief
-        assert f"/usr/local/bin/{command}" in dockerfile
+    That the image provides them is tested on the built image
+    (`test_proposers_image.py`) and in a real sandbox (`check`).
+    """
+    brief = BRIEF.read_text("utf-8")
+    named = set(re.findall(r"`(ast-grep|preflight)[ `]", brief))
+
+    assert named == set(sandbox.COMMANDS)

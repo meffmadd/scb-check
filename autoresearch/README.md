@@ -462,15 +462,37 @@ scb-check configuration only its excludes.
 `check` creates `autoresearch-check` under the network policy
 ([`proposers/policy.yaml`](proposers/policy.yaml): the default filesystem
 layout plus `/opt`, and `api.anthropic.com:443` for `/usr/local/bin/claude`
-only), syncs the real visible data into it and checks the tools, the
-layout, that no regular file the sandbox user can read anywhere on the
-filesystem (every top-level entry of the image; `/proc`, `/sys` and `/dev`
-aside) has the bytes of a held-out Python file, read-only restoration,
-scb-check's ast-grep fallback, a preflight report, that python reaches no
-host (not even the Anthropic API), and that a value sent on standard input
-arrives intact and appears in no sandbox log. It never starts a Claude
-session, and it deletes the sandbox (`--keep` keeps it). It exits 1 if a
-check fails.
+only), syncs the real visible data into it the way an increment does, and
+checks (details in [`proposers/check.py`](proposers/check.py)):
+
+- the tools the brief names, Claude Code at the pinned version, and python;
+- the brief's layout, the training checkpoints and an empty outbox;
+- that no regular file the sandbox user can read anywhere on the filesystem
+  (every top-level entry of the image; `/proc`, `/sys` and `/dev` aside)
+  has the bytes of a held-out Python file, and that no host path exists;
+- that read-only paths are not writable, and that after planting leftovers
+  (a pre-made `.sync`, `CLAUDE.md`, `.claude/`, unwritable and unreadable
+  folders, a file in `/tmp`) and tampering with training code and the
+  verdict history, the next sync leaves exactly the upload;
+- that `/usr/bin/sg` is the Linux group utility and scb-check still finds
+  ast-grep through its own fallback;
+- a preflight report on a hand-written candidate, with modules planted to
+  shadow the tool's own (in the working directory and the user site) not
+  imported;
+- that python reaches no host, not even the Anthropic API;
+- that a value sent on standard input arrives intact and appears in no
+  sandbox log;
+- that processes left by a timed-out command (detached with `setsid` and a
+  double fork) are still alive after `exec --timeout` returns and are all
+  ended by `stop`, which refuses to run on the host;
+- that the increment's download of a spoiled outbox (a link to
+  `/etc/passwd`, a hard link, an oversized file, an unreadable folder,
+  notes that are a link, scratch space with a link up the tree) takes the
+  good candidate only and writes no link.
+
+It never starts a Claude session (`claude --version` aside), and it deletes
+the sandbox (`--keep` keeps it). It exits 1 if a check fails. What it
+cannot check without a token is listed under [A pilot](#a-pilot).
 
 ### Run increments
 
@@ -700,6 +722,12 @@ In the pilot's transcript, confirm that no web tool was available or used:
 - **The token inside the sandbox.** See [The token](#the-token): a
   proposer can read it, and an encoding the search does not know would be
   saved.
+- **Deviations from #41.** The ast-grep documentation is uploaded with the
+  read-only paths at every sync instead of being built into the image (the
+  effect is the same: a pristine copy each increment). The upload guard
+  leaves out contents that the train or visible store also holds, and empty
+  files: they are visible anyway, and otherwise every upload of the
+  training code would be refused.
 - **Rule ids.** The brief says an id starts with `auto-`; `format` also
   requires lowercase hyphenated words. Preflight reports a violation.
 - **Scratch space.** `work/` is saved and uploaded in full at every
