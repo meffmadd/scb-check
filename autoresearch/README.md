@@ -327,8 +327,12 @@ and 4 use the subscription token; step 7 revokes it.
    file or a command argument.
 
    ```bash
-   export CLAUDE_CODE_OAUTH_TOKEN=...
+   read -s CLAUDE_CODE_OAUTH_TOKEN && export CLAUDE_CODE_OAUTH_TOKEN   # paste at the silent prompt
    ```
+
+   This keeps the value out of the shell history and off the screen.
+   `increment` refuses a value that contains whitespace, which a token
+   copied across a wrapped terminal line does (the API would answer 401).
 
 3. **Pilot with one proposer, then discard it** ([A pilot](#a-pilot)).
    Before discarding, read the transcript under

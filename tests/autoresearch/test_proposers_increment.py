@@ -764,6 +764,24 @@ def test_the_command_refuses_to_start_without_a_token(
     assert "CLAUDE_CODE_OAUTH_TOKEN" in result.output
 
 
+def test_the_command_refuses_a_token_that_contains_whitespace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The command refuses a token that contains whitespace, without printing it."""
+    broken = TOKEN[:20] + "  " + TOKEN[20:]
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", broken)
+    # Logging set up under the runner's captured streams would outlive them.
+    monkeypatch.setattr(
+        "autoresearch.proposers.cli.configure_logging", lambda _: None
+    )
+
+    result = CliRunner().invoke(app, ["increment"])
+
+    assert result.exit_code == 2
+    assert "whitespace" in result.output
+    assert TOKEN[:20] not in result.output
+
+
 def test_claude_is_started_with_file_and_shell_tools_only(
     tmp_path: Path,
 ) -> None:

@@ -146,6 +146,14 @@ def increment(  # noqa: PLR0913 - CLI options
             err=True,
         )
         raise typer.Exit(code=2)
+    if any(character.isspace() for character in token):
+        # A token copied across a wrapped terminal line; the API answers 401.
+        typer.echo(
+            f"error: {TOKEN_ENV} contains whitespace, usually from a line "
+            "break in the copied value; set it again without it",
+            err=True,
+        )
+        raise typer.Exit(code=2)
     redact = TokenGuard(token)
     try:
         make = _increment_factory(
