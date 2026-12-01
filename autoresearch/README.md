@@ -339,7 +339,7 @@ round's verdict file shows each candidate's survival and extra shares.
 |---|---|---|
 | `file` | none: the gate is not applied and not listed | – |
 | `function` | its unit: the outermost function holding it (decorators included; a method is its own unit, not its class); outside any function, the statement holding it directly in the module or a class body (a class definition it covers whole is such a statement); on a class header, the header only. The fragment is the file with every line blanked except the unit's lines and the header lines (`class X(...):`) of the classes around it, so line numbers stay the same. A match spanning several statements (a class body, the whole module) has no unit and does not survive | every unit of every file: functions, statements, class headers and whole classes |
-| `line` | its own lines, with their common indentation removed so that an indented statement parses; fragment lines map back to file lines. A match longer than `max_match_lines` (1) does not survive | every window of 1 to `max_match_lines` lines of every file that starts and ends on a non-blank line |
+| `line` | its own lines, with their common indentation removed so that an indented statement parses; fragment lines map back to file lines. A match longer than `max_match_lines` (1) does not survive | every window of 1 to `max_match_lines` lines of every file that starts and ends on a non-blank line and holds no line of a string spanning several lines (docstring lines are text; a line that opens such a string after code, like an assignment, stays a code line; comment lines are windows) |
 
 - **Contents the gate cannot cut.** A content that ast-grep does not read
   whole with scb-check's line numbers has no units and no windows, at
@@ -348,9 +348,8 @@ round's verdict file shows each candidate's survival and extra shares.
   that is not valid UTF-8 (scb-check keeps it, read with replacement
   characters; ast-grep skips the file) and one with a carriage return
   outside CRLF (scb-check reads universal newlines, so it counts more lines
-  than ast-grep, which puts every match on the first line). At level
-  `function`, the same holds for a content whose tree-sitter-python tree
-  has an error; scb-check leaves those out of a store, but a file with
+  than ast-grep, which puts every match on the first line). The same holds
+  for a content whose tree-sitter-python tree has an error; scb-check leaves those out of a store, but a file with
   lone carriage returns parses for scb-check and not for the gate. The
   ledger records `unusable_contents` and `unusable_matches`.
 - **Lone clauses at level `line`.** Cut out alone, a one-line `elif`,

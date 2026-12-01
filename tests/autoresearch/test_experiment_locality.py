@@ -918,3 +918,46 @@ def test_a_content_with_carriage_return_line_breaks_adds_no_fragment(
     assert result["survived"] == 1
     assert result["extra"] == 0
     assert result["matches"] == 1 + result["unusable_matches"]
+
+
+CALL_PRINT = """
+id: auto-print-call
+language: python
+severity: info
+message: Printing hides output from callers.
+rule:
+  pattern: print($A)
+"""
+
+STRINGS = '''def f(x):
+    """Return True if x == None, else False.
+
+    Example::
+
+        print(x)
+        y = x == None
+    """
+    # print(x) commented out
+    return x
+
+
+QUERY = """
+print(rows)
+x == None
+"""
+
+
+def g(x):
+    print(x)
+    return x == None
+'''
+
+
+@pytest.mark.parametrize("rule", [CALL_PRINT, PLAIN], ids=["print", "none"])
+def test_lines_inside_a_multi_line_string_are_no_windows(
+    store_of: Callable[..., Corpus], tmp_path: Path, rule: str
+) -> None:
+    """Docstring and string lines are text, not code, at level line."""
+    result = _measure(store_of, tmp_path, rule, LINE, app=STRINGS)
+
+    assert (result["matches"], result["survived"], result["extra"]) == (1, 1, 0)

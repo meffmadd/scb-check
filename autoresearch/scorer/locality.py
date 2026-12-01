@@ -36,14 +36,16 @@ A content that ast-grep does not read whole with scb-check's line numbers
 has no units at either level: one that is not valid UTF-8 (ast-grep skips
 it; scb-check keeps it, read with replacement characters) and one with a
 carriage return that is not part of CRLF (scb-check reads universal
-newlines, ast-grep counts line feeds only). At level `function` neither has
-one whose tree-sitter-python tree has an error (scb-check leaves those out
-of a store, so only a store built otherwise can hold one): none of its matches survives and it adds no fragment, so a rule
-cannot pass by matching mostly in such files.
+newlines, ast-grep counts line feeds only); nor has one whose
+tree-sitter-python tree has an error (scb-check leaves those out of a
+store, so only a store built otherwise holds one). None of such a
+content's matches survives and it adds no fragment, so a rule cannot pass
+by matching mostly in such files.
 
 **Level `line`.** A fragment is a window of the file's lines (at most
-`max_match_lines`, starting and ending on a non-blank line) with their
-common indentation removed, so that an indented statement parses; fragment
+`max_match_lines`, starting and ending on a non-blank line, none of them
+a line of a string that spans several lines, such as a docstring) with their common indentation
+removed, so that an indented statement parses; fragment
 lines map back to file lines. A match's fragment is its own lines; a match
 longer than `max_match_lines` does not survive. Every window of every file
 is scanned for the extra share. Out of context, a lone `elif`, `else` or
@@ -84,7 +86,7 @@ from autoresearch.scorer.store import write_json
 FUNCTION = "function"
 LINE = "line"
 # Bump when the fragments of a level change, so cached ones are not reused.
-FRAGMENT_FORMAT = 6
+FRAGMENT_FORMAT = 8
 _PARSER = Parser(Language(tree_sitter_python.language()))
 _FUNCTION = "function_definition"
 _CLASS = "class_definition"
@@ -335,9 +337,21 @@ class _Units:
 def line_units(
     data: bytes, max_match_lines: int
 ) -> tuple[FileUnits, dict[str, bytes]]:
-    """The windows of one content at level `line`, and their fragments."""
+    """The windows of one content at level `line`, and their fragments.
+
+    A line inside a string that spans several lines (a docstring, a SQL
+    text) is text, not code: no window holds it.
+    """
+    root = _PARSER.parse(data).root_node
+    if root.has_error:
+        return FileUnits(parsed=False, units=()), {}
     lines = data.split(b"\n")
-    filled = [number for number, line in enumerate(lines, 1) if line.strip()]
+    text = _string_rows(root, lines)
+    filled = [
+        number
+        for number, line in enumerate(lines, 1)
+        if line.strip() and number not in text
+    ]
     nonblank = frozenset(filled)
     units = []
     fragments: dict[str, bytes] = {}
@@ -488,6 +502,26 @@ def _outermost_functions(root: Node) -> Iterator[Node]:
             yield node
         else:
             stack.extend(node.children)
+
+
+def _string_rows(root: Node, lines: list[bytes]) -> frozenset[int]:
+    """Lines (1-based) of strings that span several lines, code lines aside.
+
+    A line where such a string opens belongs to it when the string is all
+    the line starts with (a docstring); an assignment that opens one stays a
+    code line.
+    """
+    rows: set[int] = set()
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if node.type == "string" and node.end_point.row > node.start_point.row:
+            first, last = _rows(node)
+            opens = node.start_point.column == _indent(lines[first - 1])
+            rows.update(range(first if opens else first + 1, last + 1))
+        else:
+            stack.extend(node.children)
+    return frozenset(rows)
 
 
 def _holds(node: Node, kind: str) -> bool:
