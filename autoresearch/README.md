@@ -341,7 +341,7 @@ round's verdict file shows each candidate's survival and extra shares.
 | Level | Fragment of a match | Scanned for the extra share |
 |---|---|---|
 | `file` | none: the gate is not applied and not listed | – |
-| `function` | its unit: the outermost function holding it (decorators included; a method is its own unit, not its class); outside any function, the statement holding it directly in the module or a class body (a class definition it covers whole is such a statement); on a class header, the header only. The fragment is the file with every line blanked except the unit's lines and the header lines (`class X(...):`) of the classes around it, so line numbers stay the same. A match spanning several statements (a class body, the whole module) has no unit and does not survive | every unit of every file: functions, statements, class headers and whole classes |
+| `function` | its unit: the outermost function holding it (decorators included; a method is its own unit, not its class); else the smallest piece holding it that holds no function: a statement in the module or a class body (comments included), a class without methods, or a class header (decorators to the colon), wherever the class sits. A statement that holds functions (a module-level `if`, `try` or `with` around definitions) is no unit; its header lines (`if ...:`, `else:`, `except ...:`) and the statements of its blocks are. The fragment is the file with every line blanked except the unit's lines and the header lines (`class X(...):`) of the classes around it, so line numbers stay the same. So a match that spans a function other than its own unit (a class with methods, a block of definitions, the whole module) has no unit and does not survive, and a match on a class header never sees the class body | every unit of every file. A header unit's fragment is a class (or block) cut down to its header; a match of that cut node itself (it starts where the class, its decorators or the block statement start, and ends with the header) is the gate's artefact and does not count as extra |
 | `line` | its own lines, with their common indentation removed so that an indented statement parses; fragment lines map back to file lines. A match longer than `max_match_lines` (1) does not survive | every window of 1 to `max_match_lines` lines of every file that starts and ends on a non-blank line and holds no line of a string spanning several lines (docstring lines are text; a line that opens such a string after code, like an assignment, stays a code line; comment lines are windows) |
 
 - **Contents the gate cannot cut.** A content that ast-grep does not read
@@ -428,11 +428,9 @@ uv run python -m autoresearch.proposers increment --settings autoresearch/config
 
 Measured with ast-grep 0.42.1 on the code proposers see (train `mvvault`
 and `nox`, 35 distinct contents): at level `function` every native rule
-with matches keeps all of them (65 rules, 1,264 matches) and all 12 rules
-accepted by the first run keep none (777 matches). One native rule,
-`empty-exception-subclass`, would still fail there on its extra share
-(20 matches, 26 extra): a class header cut out alone has no body, so every
-exception class looks empty. At level `line` with `max_match_lines = 1`,
+with matches keeps all of them, with no extra match (65 rules, 1,264
+matches), and the 22 rules accepted so far by the unrestricted run keep
+none (1,247 matches). At level `line` with `max_match_lines = 1`,
 387 of the 1,264 native matches survive (31%; multi-line matches and rules
 that read a neighbouring statement or their enclosing function lose theirs,
 and the prototype's 64% allowed matches of any length), the fragments add
@@ -957,20 +955,33 @@ In the pilot's transcript, confirm that no web tool was available or used:
   training code would be refused.
 - **Rule ids.** The brief says an id starts with `auto-`; `format` also
   requires lowercase hyphenated words. Preflight reports a violation.
-- **Locality artefacts.** A fragment is code cut out of context, and some
-  rules fire on the cut itself. At level `function`, a class header cut out
-  alone has no body, so a rule on "empty" classes fires on every header
-  (`empty-exception-subclass` gains 26 extra matches on the visible code);
-  at level `line`, a line from the middle of a call can parse as a
-  statement of its own (`comprehension-used-but-ignored-result`). Both
-  count as extra, as they would when the rule is run on one edited
-  function or line.
-- **What locality cannot see.** Signals inside one function that
-  correlate with module size (a dispatcher that gains a branch per feature,
-  a function referencing many module constants), names that only appear in
-  late features, and a rule that mixes a local pattern with a file-level
-  one under the 5% extra threshold all pass the gate; `trend` and
-  `clean-ratio` have to stop them.
+- **Class rules at level `function`.** A rule whose match is the class
+  node of a class with methods has no unit and fails (the class holds
+  functions). A proposer who means a property of the class header must
+  match the header's parts (`argument_list`, the name, a decorator), not
+  the class node; class nodes of classes without methods are fine
+  (`empty-exception-subclass` passes). The approved function brief does
+  not say this; it is the experimenter's call whether to add it.
+- **Locality artefacts at level `line`.** A line cut out of context can
+  parse as a statement of its own: a line from the middle of a call
+  (`comprehension-used-but-ignored-result`, 10 extra matches on the visible
+  code) or a class header alone (`empty-exception-subclass`, 26). These
+  count as extra, as they would when the rule is run on one edited line.
+  At level `function`, only the cut node of a header fragment is exempt.
+- **Fragment size at level `function`.** A fragment is masked in place,
+  so it is as long as the file up to its unit's end: a module of n
+  top-level statements costs about n²/2 blank lines of fragments. Typical
+  files are small; a module of tens of thousands of statements would make
+  the cache large.
+- **What locality cannot see.** Measured with the review's probes:
+  `nthChild` inside one growing function (a dispatcher that gains a branch
+  per feature) passes at level `function` (10 of 10 matches survive, no
+  extra); a rule that mixes a local alternative with a file-level one
+  stays under the thresholds when the file-level part is rare (1 such
+  match in 151 passes; 3 in 45 fails). Signals inside one function that
+  correlate with module size (a function referencing many module
+  constants) and names that only appear in late features pass too;
+  `trend` and `clean-ratio` have to stop them.
 - **Scratch space.** `work/` is saved and uploaded in full at every
   increment, within its limits (see
   [What comes back](#what-comes-back-and-its-limits)). The upload guard
