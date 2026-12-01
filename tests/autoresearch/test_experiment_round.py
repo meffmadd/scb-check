@@ -552,8 +552,8 @@ def test_a_candidate_with_a_symbolic_link_is_rejected_as_format(
         (run.candidates / "linked").symlink_to(outside)
     else:
         folder = run.add("linked", "auto-good")
-        target = folder / ("rule.yaml" if link == "rule" else "positive/p0.py")
-        source = outside / ("rule.yaml" if link == "rule" else "positive/p0.py")
+        target = folder / ("rule.yml" if link == "rule" else "positive/p0.py")
+        source = outside / ("rule.yml" if link == "rule" else "positive/p0.py")
         target.unlink()
         target.symlink_to(source)
 

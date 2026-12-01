@@ -184,7 +184,7 @@ uv run python -m autoresearch.scorer round CANDIDATES_DIR --state autoresearch/o
 `CANDIDATES_DIR` holds one folder per candidate:
 
 ```
-<name>/rule.yaml       one rule: id `auto-` plus lowercase letters and
+<name>/rule.yml        one rule: id `auto-` plus lowercase letters and
                        digits in hyphen-separated words, language python, a message
                        saying why the pattern hurts and what to write instead;
                        at most 30 lines; no files:/ignores:; severity hint,
@@ -193,7 +193,7 @@ uv run python -m autoresearch.scorer round CANDIDATES_DIR --state autoresearch/o
 <name>/negative/*.py   at least 2, none matched
 ```
 
-1. A rule content (SHA-256 of `rule.yaml`) already in the ledger gets its
+1. A rule content (SHA-256 of `rule.yml`) already in the ledger gets its
    recorded verdict and no new evaluation. Rejection is final (for
    `format`, see below).
 2. `format`: the contract above, fixtures scanned by the scorer's own

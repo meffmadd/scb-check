@@ -299,7 +299,7 @@ def candidate(  # noqa: PLR0913 - every knob of the candidate format
     folder = directory / name
     (folder / "positive").mkdir(parents=True)
     (folder / "negative").mkdir()
-    (folder / "rule.yaml").write_text(
+    (folder / "rule.yml").write_text(
         f"id: {rule_id}\nlanguage: python\nseverity: warning\n"
         "message: Hides intent; write the direct form instead.\n"
         f"rule:\n  pattern: {rule_id.replace('-', '_')}\n{extra}",

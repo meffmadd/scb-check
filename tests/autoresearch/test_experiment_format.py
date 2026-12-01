@@ -77,7 +77,7 @@ def test_a_rule_file_without_a_usable_rule_is_malformed(
 ) -> None:
     """A rule file without a usable rule is malformed."""
     folder = candidate(tmp_path, "c", "auto-x")
-    (folder / "rule.yaml").write_text(text, encoding="utf-8")
+    (folder / "rule.yml").write_text(text, encoding="utf-8")
 
     assert _problems(folder)
 
@@ -97,9 +97,9 @@ def test_a_rule_rejected_by_ast_grep_is_malformed(
 def test_a_missing_rule_file_is_malformed(tmp_path: Path) -> None:
     """A missing rule file is malformed."""
     folder = candidate(tmp_path, "c", "auto-x")
-    (folder / "rule.yaml").unlink()
+    (folder / "rule.yml").unlink()
 
-    assert _problems(folder) == ("missing or unreadable rule.yaml",)
+    assert _problems(folder) == ("missing or unreadable rule.yml",)
 
 
 def test_the_committed_thresholds_are_the_agreed_defaults() -> None:
@@ -199,7 +199,7 @@ def test_a_rate_is_the_mean_over_problems_of_distinct_contents(
 def test_an_unsafe_rule_id_is_malformed(tmp_path: Path, rule_id: str) -> None:
     """An unsafe rule id is malformed."""
     folder = candidate(tmp_path, "c", "auto-x")
-    rule = folder / "rule.yaml"
+    rule = folder / "rule.yml"
     rule.write_text(
         rule.read_text("utf-8").replace("id: auto-x", f"id: '{rule_id}'"),
         encoding="utf-8",

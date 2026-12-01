@@ -3,13 +3,13 @@
 A candidate is a folder:
 
     <name>/
-      rule.yaml        one ast-grep rule for Python, id starting `auto-`,
+      rule.yml        one ast-grep rule for Python, id starting `auto-`,
                        with a message; at most `max_rule_lines` lines
       positive/*.py    at least `min_positive` files, each matched
       negative/*.py    at least `min_negative` files, none matched
 
 Fixtures are scanned with the scorer's own ast-grep call. A candidate's
-identity is its rule content: the SHA-256 of `rule.yaml`'s bytes.
+identity is its rule content: the SHA-256 of `rule.yml`'s bytes.
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ from autoresearch.scorer.astgrep import AstGrepUnavailableError
 from autoresearch.scorer.astgrep import scan
 from autoresearch.scorer.candidates import rule_documents
 
-RULE_FILE = "rule.yaml"
+RULE_FILE = "rule.yml"
 POSITIVE = "positive"
 NEGATIVE = "negative"
 AUTO_PREFIX = "auto-"
