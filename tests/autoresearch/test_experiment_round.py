@@ -566,9 +566,10 @@ def test_a_candidate_with_a_symbolic_link_is_rejected_as_format(
 
 
 # What the code at 767dc1e (before the locality gate) writes at level `file`,
-# fixed by running that commit's round on this module's experiment. Level
-# `file` must keep writing exactly these shapes, so the old code can read a
-# state the new code continued.
+# fixed by running that commit's round on this module's experiment. The base
+# branch (`autoresearch`, #41) keeps that scorer unchanged. Level `file` must
+# keep writing exactly these shapes, so the base's code can read a state the
+# new code continued.
 _COMMON_767DC1E = {
     "config_sha256",
     "kind",

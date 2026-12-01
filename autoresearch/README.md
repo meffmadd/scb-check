@@ -415,8 +415,10 @@ uv run python -m autoresearch.proposers increment --settings autoresearch/config
   keeps the rest word for word. The level `function` wording was approved
   by the experimenter on 2026-12-01; **the level `line` wording still needs
   the experimenter's approval before a line run.** A change of wording is
-  an edit of the brief file (and of the test's passage table), before the
-  level's first increment (the run record holds the brief's digest).
+  an edit of the brief file (and of the test's passage table); a state
+  already started at that level continues only with `increment
+  --accept-new-brief` (the run record holds the digest of the level's
+  brief, and only that brief's change is accepted).
   `increment` refuses settings a brief would misstate: a level brief
   without `all_failed_gates`, `brief.md` with it, and `brief.line.md`
   ("each match covers one line") with `max_match_lines` other than 1,
@@ -523,29 +525,37 @@ and 4 use the subscription token; step 7 revokes it.
    The unrestricted experiment under `autoresearch/out/proposers` was
    started on image `autoresearch-proposer:1` with the `proposers.toml` of
    commit `767dc1e`, and its run record holds both. It continues on them,
-   unchanged, with that file's bytes:
+   unchanged, with that file's bytes. Its run record also holds the digest
+   of the brief it last ran with: the first increment after `brief.md`
+   gained #41's two sentences needs `--accept-new-brief`, once (without it
+   the increment refuses with exit status 2 and changes nothing; if the
+   state already continued with the new brief, the option does nothing).
+   The later ones run without it:
 
    ```bash
    git show 767dc1e:autoresearch/proposers.toml > autoresearch/out/proposers-v1.toml
+   uv run python -m autoresearch.proposers increment --proposers autoresearch/out/proposers-v1.toml --accept-new-brief --count 5 --cap 120
    uv run python -m autoresearch.proposers increment --proposers autoresearch/out/proposers-v1.toml --count 5 --cap 120
    ```
 
    A new unrestricted experiment, on image 2, is plain
    `increment --count 5 --cap 120` with another `--state`.
 
-   *Optional: change the brief mid-experiment.* Edit
-   [`proposers/brief.md`](proposers/brief.md) between increments, then add
-   `--accept-new-brief` to the next run, once. Without it the increment
+   *Optional: change the brief mid-experiment.* Edit the brief of the
+   state's level ([`proposers/brief.md`](proposers/brief.md) at level
+   `file`, `brief.function.md` or `brief.line.md` otherwise) between
+   increments, then add `--accept-new-brief` to the state's next run, once,
+   with its usual options. Without it the increment
    refuses the changed brief (exit status 2). The option accepts a changed
    brief only: a changed image, version, model, effort, setting or split is
-   still refused. The change is recorded in
-   `autoresearch/out/proposers/current/brief_changes.jsonl` (see
+   still refused. The change is recorded in the state's
+   `current/brief_changes.jsonl` (see
    [Run increments](#run-increments)). Before running, check that every
    path and command the new brief names still exists in a synced sandbox:
    `uv run pytest tests/autoresearch/test_proposers_preflight.py`.
 
    ```bash
-   uv run python -m autoresearch.proposers increment --accept-new-brief --count 5 --cap 120
+   uv run python -m autoresearch.proposers increment --settings autoresearch/config.function.toml --state autoresearch/out/proposers-function --accept-new-brief --count 5 --cap 120
    ```
 
 5. **Delete the sandboxes** of each state, keeping the saved state.
@@ -757,7 +767,9 @@ The brief is the one exception that can be allowed. It steers the search
 but does not change how candidates are judged, so a state can carry on with
 a new brief: its accepted rules, history and the proposers' notes stay.
 `increment --accept-new-brief` runs an increment whose run record differs
-from the saved one **only** in the brief's digest; any other difference is
+from the saved one **only** in the brief's digest (the digest of the brief
+of the state's level, so an edit of another level's brief changes nothing
+for it); any other difference is
 still refused, with or without the option, and with an unchanged brief the
 option does nothing. The change is recorded in the generation the increment
 commits, in `brief_changes.jsonl`, one JSON line per change:

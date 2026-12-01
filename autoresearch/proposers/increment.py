@@ -81,7 +81,8 @@ BRIEF = Path(__file__).resolve().parent / "brief.md"
 BRIEF_KEY = "brief_sha256"
 BRIEF_CHANGES = "brief_changes.jsonl"
 # The brief of each locality level (#42): `brief.md` at level `file`; the
-# others are `brief.md` with the level's passages, the experimenter's text.
+# others are `brief.md` with the level's passages, the experimenter's text,
+# and without the two sentences #41 added for level `file` only.
 BRIEFS = {
     "file": BRIEF,
     "function": BRIEF.with_name("brief.function.md"),
