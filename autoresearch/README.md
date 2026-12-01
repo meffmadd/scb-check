@@ -733,7 +733,10 @@ In the pilot's transcript, confirm that no web tool was available or used:
 - **Rule ids.** The brief says an id starts with `auto-`; `format` also
   requires lowercase hyphenated words. Preflight reports a violation.
 - **Scratch space.** `work/` is saved and uploaded in full at every
-  increment; it has no size limit. The upload guard covers it too: if a
-  proposer writes a file whose bytes equal a held-out Python file (only
-  plausible for a trivial file), every later increment stops with the
-  file's name until it is removed from `current/proposers/<p>/work/`.
+  increment, within its limits (see
+  [What comes back](#what-comes-back-and-its-limits)). The upload guard
+  covers it too: if a proposer writes a file whose bytes equal a held-out
+  Python file (only plausible for a trivial file), every later increment
+  stops with the file's name until it is removed from
+  `current/proposers/<p>/work/` (and `manifest.json` updated, or the
+  previous generation used).
