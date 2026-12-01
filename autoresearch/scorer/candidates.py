@@ -34,7 +34,10 @@ def candidate_lines(
 
     Contents not yet scanned for this rule content are scanned with one
     ast-grep invocation; a failed scan raises instead of matching nothing.
+    Raises `StoreError` on a store that may not be scored with candidates
+    (see `Corpus.require_candidate_scans`).
     """
+    corpus.require_candidate_scans()
     text = rule_file.read_text(encoding="utf-8")
     try:
         rule_documents(text)

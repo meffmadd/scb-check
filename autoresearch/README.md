@@ -90,6 +90,11 @@ uv run python -m autoresearch.scorer ablate --out autoresearch/out/ablation
   sorted by Δ.
 - `--series MANIFEST:SERIES` (repeatable) restricts any of these commands. A
   manifest is named by its file stem.
+- Candidate rule files are scored only on role stores of visible or round
+  data (`train`, `validation`, `visible`, `gate`; see
+  [Data roles](#data-roles)). A store built with `build` has no role and
+  holds every series, test included, so it scores native rules only. The
+  `test` and `final` stores are always locked; only `final` opens them.
 
 ## Definitions
 
@@ -144,6 +149,7 @@ uv run python -m autoresearch.scorer ablate --out autoresearch/out/ablation
 
 A locked store is refused by every scorer command (`score`, `compare`,
 `ablate`, `parity`, `round`) and opened only by `final`. The lock is sticky.
+Each store records its role in `store.json`, and the role never changes.
 
 ```bash
 S=/path/to/scratch   # manifests and their shared scb-check configuration
@@ -267,5 +273,9 @@ and a `final` ledger record:
   Python versions before 3.12, so a rule built on 3.10 to 3.12 syntax passes
   `clean-ratio` easily. This is left to the human read of accepted rules.
 - **The slice-1 store.** `out/store` (built for parity and the ablation)
-  holds every series, test included, and is not locked. Rounds and the final
-  command never read it; delete it if it should not exist.
+  holds every series, test included, and is not locked. It has no role, so
+  every command refuses candidate rules on it; native rules (parity,
+  ablation) still work. Rounds and the final command never read it.
+- **Stores built before roles were recorded** carry no role and refuse
+  candidate rules. Run `stores` again; it analyses nothing new and records
+  each store's role.

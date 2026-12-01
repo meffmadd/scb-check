@@ -22,6 +22,7 @@ from autoresearch.scorer.corpus import CLEAN_ROLES
 from autoresearch.scorer.manifests import Manifest
 from autoresearch.scorer.splits import BenchmarkSplit
 from autoresearch.scorer.splits import dump_toml
+from autoresearch.scorer.store import HELD_OUT_ROLES
 from autoresearch.scorer.store import BuildResult
 from autoresearch.scorer.store import Corpus
 from autoresearch.scorer.store import build
@@ -30,7 +31,7 @@ from autoresearch.scorer.store import write_bytes
 
 BENCHMARK_ROLES = ("train", "validation", "test")
 ROLES = (*BENCHMARK_ROLES, *CLEAN_ROLES)
-LOCKED_ROLES = frozenset({"test", "final"})
+LOCKED_ROLES = HELD_OUT_ROLES
 CLEAN_STEP = "release"
 DEFAULT_DATA = Path("autoresearch/out/data")
 
@@ -148,6 +149,7 @@ def build_role_stores(
             config_path,
             jobs=jobs,
             locked=role in LOCKED_ROLES,
+            role=role,
         )
         for role, paths in manifests_by_role.items()
     }

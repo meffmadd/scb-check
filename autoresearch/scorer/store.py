@@ -57,6 +57,9 @@ from scb_check.resources import rules_file
 from scb_check.tree_walking.models import Language
 
 STORE_FORMAT = 1
+HELD_OUT_ROLES = frozenset({"test", "final"})
+SCANNABLE_ROLES = frozenset({"train", "validation", "visible", "gate"})
+STORE_ROLES = HELD_OUT_ROLES | SCANNABLE_ROLES
 _EXTRA_RULES_ENV = "SCB_CHECK_EXTRA_SLOP_RULES"
 _META = "store.json"
 _BUILD_LOCK = ".build.lock"
@@ -115,7 +118,12 @@ class BuildResult:
 
 @dataclass(frozen=True, slots=True)
 class Corpus:
-    """A loaded, fresh store: the manifests' series and everything they reference."""
+    """A loaded, fresh store: the manifests' series and everything they reference.
+
+    `role` is the data role the store was built for (`None` for a store
+    built by the slice-1 `build` command); `unlocked` is set only when the
+    final evaluation opened a locked store.
+    """
 
     store: Store
     identity: Identity
@@ -123,6 +131,24 @@ class Corpus:
     native_rule_ids: tuple[str, ...]
     snapshots: Mapping[Path, SnapshotRecord]
     contents: Mapping[str, ContentRecord]
+    role: str | None = None
+    unlocked: bool = False
+
+    def require_candidate_scans(self) -> None:
+        """Raise unless candidate rules may be scored on this store.
+
+        Only role stores of visible or round data (`train`, `validation`,
+        `visible`, `gate`) and stores the final evaluation unlocked qualify;
+        a store without a role, such as slice 1's store of every series,
+        is scored with native rules only.
+        """
+        if self.unlocked or self.role in SCANNABLE_ROLES:
+            return
+        raise StoreError(
+            f"store at {self.store.root} has role {self.role!r}: candidate "
+            "rules are scored only on the train, validation, visible and "
+            "gate role stores (native rules work on any store)"
+        )
 
     @property
     def series(self) -> tuple[Series, ...]:
@@ -276,13 +302,14 @@ def native_rule_ids() -> tuple[str, ...]:
         return tuple(sorted(load_rule_ids(path)))
 
 
-def build(
+def build(  # noqa: PLR0913 - the inputs of one build
     store_dir: Path,
     manifest_paths: tuple[Path, ...],
     config_path: Path,
     *,
     jobs: int = 0,
     locked: bool = False,
+    role: str | None = None,
 ) -> BuildResult:
     """Analyse every snapshot of the manifests that the store does not hold yet.
 
@@ -294,7 +321,9 @@ def build(
     are never stored as matching nothing.
 
     A `locked` store is refused by `load_corpus` unless it is unlocked
-    explicitly. The lock is sticky: rebuilding never removes it.
+    explicitly. The lock is sticky: rebuilding never removes it. `role`
+    records the data role (see `STORE_ROLES`); `test` and `final` are always
+    locked, and a store's role never changes once recorded.
 
     Only one build of a store runs at a time; a second one raises at once.
     """
@@ -305,9 +334,17 @@ def build(
         tuple(path.absolute() for path in manifest_paths)
     )
     store = Store(store_dir)
+    if role is not None and role not in STORE_ROLES:
+        raise StoreError(f"unknown role {role!r}")
     with _exclusive_build(store):
         return _build(
-            store, manifests, config_path, config, jobs, locked=locked
+            store,
+            manifests,
+            config_path,
+            config,
+            jobs,
+            locked=locked or role in HELD_OUT_ROLES,
+            role=role,
         )
 
 
@@ -335,10 +372,18 @@ def _build(  # noqa: PLR0913 - the inputs of one build
     jobs: int,
     *,
     locked: bool,
+    role: str | None,
 ) -> BuildResult:
     identity = current_identity(config)
     previous = store.read_meta() or {}
     locked = locked or bool(previous.get("locked"))
+    recorded = previous.get("role")
+    if role is not None and recorded is not None and recorded != role:
+        raise StoreError(
+            f"store at {store.root} was built for role {recorded!r}, "
+            f"not {role!r}"
+        )
+    role = role or (str(recorded) if recorded is not None else None)
     reset = _prepare(store, identity)
     # Metadata first, so that a failed check leaves a store, not a directory
     # that the next build refuses as foreign. The lock and the final
@@ -349,6 +394,7 @@ def _build(  # noqa: PLR0913 - the inputs of one build
             "config": str(config_path),
             "manifests": [str(manifest.path) for manifest in manifests],
             "locked": locked,
+            "role": role,
             **({_SPENT: previous[_SPENT]} if _SPENT in previous else {}),
         }
     )
@@ -534,6 +580,8 @@ def load_corpus(store_dir: Path, *, unlock: bool = False) -> Corpus:
         contents=MappingProxyType(
             {cid: store.read_content(cid) for cid in content_ids}
         ),
+        role=None if meta.get("role") is None else str(meta["role"]),
+        unlocked=unlock,
     )
 
 

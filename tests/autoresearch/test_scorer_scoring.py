@@ -31,7 +31,7 @@ def _overlap_store(bench: Bench) -> None:
     manifest = bench.manifest(
         "run", ["1"], {"alpha": {"1": bench.snapshot("s1", {"m.py": text})}}
     )
-    build(bench.store, (manifest,), bench.config, jobs=1)
+    build(bench.store, (manifest,), bench.config, jobs=1, role="validation")
 
 
 def _flagged(bench: Bench, spec: str) -> int:
@@ -69,7 +69,9 @@ def test_candidate_scores_exactly_like_the_same_native_rule(
     bench: Bench,
 ) -> None:
     """Candidate scores exactly like the same native rule."""
-    build(bench.store, trend_bench(bench), bench.config, jobs=1)
+    build(
+        bench.store, trend_bench(bench), bench.config, jobs=1, role="validation"
+    )
     candidate = bench.candidate("cand", RULE_A)
 
     assert score(bench.store, str(candidate)) == score(bench.store, RULE_A) | {
@@ -100,7 +102,7 @@ def test_new_candidate_rule_is_scored_alone(bench: Bench) -> None:
     manifest = bench.manifest(
         "run", ["1"], {"alpha": {"1": bench.snapshot("s1", {"m.py": text})}}
     )
-    build(bench.store, (manifest,), bench.config, jobs=1)
+    build(bench.store, (manifest,), bench.config, jobs=1, role="validation")
     candidate = bench.candidate("auto", "auto-new")
 
     assert _flagged(bench, str(candidate)) == 1
@@ -127,7 +129,7 @@ def test_candidate_scans_each_distinct_python_content_once(
             }
         },
     )
-    build(bench.store, (manifest,), bench.config, jobs=1)
+    build(bench.store, (manifest,), bench.config, jobs=1, role="validation")
     cand_a = bench.candidate("cand_a", RULE_A)
     cand_b = bench.candidate("cand_b", RULE_B)
 
@@ -207,7 +209,9 @@ def test_candidate_scan_with_a_missing_content_copy_raises(
 @pytest.mark.usefixtures("fakes")
 def test_series_subset_restricts_output_and_summary(bench: Bench) -> None:
     """Series subset restricts output and summary."""
-    build(bench.store, trend_bench(bench), bench.config, jobs=1)
+    build(
+        bench.store, trend_bench(bench), bench.config, jobs=1, role="validation"
+    )
 
     result = score(bench.store, RULE_A, series=("second:alpha", "first:beta"))
 
@@ -225,7 +229,9 @@ def test_series_subset_restricts_output_and_summary(bench: Bench) -> None:
 @pytest.mark.usefixtures("fakes")
 def test_unknown_rule_or_series_is_an_error(bench: Bench) -> None:
     """Unknown rule or series is an error."""
-    build(bench.store, trend_bench(bench), bench.config, jobs=1)
+    build(
+        bench.store, trend_bench(bench), bench.config, jobs=1, role="validation"
+    )
 
     with pytest.raises(ValueError, match="unknown native rule"):
         score(bench.store, "no-such-rule")
