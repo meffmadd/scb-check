@@ -39,9 +39,14 @@ class ProposerSettings:
         """Proposer names: `p1`, `p2`, ..."""
         return tuple(f"p{index}" for index in range(1, self.proposers + 1))
 
-    def sandbox(self, proposer: str) -> str:
-        """Sandbox name of one proposer."""
-        return f"{self.sandbox_prefix}-{proposer}"
+    def sandbox(self, state: Path, proposer: str) -> str:
+        """Sandbox name of one proposer of the state at `state`.
+
+        The name holds a digest of the state's absolute path, so two states
+        (the experiment and a pilot) never share a sandbox.
+        """
+        digest = hashlib.sha256(str(state.absolute()).encode()).hexdigest()
+        return f"{self.sandbox_prefix}-{digest[:8]}-{proposer}"
 
 
 _KEYS: dict[str, dict[str, tuple[str, type]]] = {

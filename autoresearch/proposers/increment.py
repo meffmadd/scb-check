@@ -68,6 +68,8 @@ from autoresearch.proposers.uploads import Sources
 from autoresearch.proposers.uploads import guard
 from autoresearch.proposers.uploads import stage
 from autoresearch.scorer.gates import FORMAT
+from autoresearch.scorer.ledger import Ledger
+from autoresearch.scorer.state import ExperimentState
 from autoresearch.scorer.store import write_bytes
 from autoresearch.scorer.store import write_json
 
@@ -180,7 +182,7 @@ def run_increment(increment: Increment) -> dict[str, Any]:
     """Run one increment from the saved state; see the module doc."""
     TokenGuard(increment.token)  # refuses an empty token
     saved = SavedState(increment.state)
-    with saved.exclusive():
+    with saved.exclusive(), saved.evaluation_locked():
         saved.recover()
         current = saved.current()
         progress = read_progress(current)
@@ -291,7 +293,7 @@ class _Steps:
         }
         guard(staged.values(), self.increment.forbidden)
         for proposer, folder in staged.items():
-            name = self.settings.sandbox(proposer)
+            name = self.settings.sandbox(self.increment.state, proposer)
             if not self.backend.exists(name):
                 self.increment.log(f"creating sandbox {name}")
                 self.backend.create(name)
@@ -348,7 +350,7 @@ class _Steps:
                 transcript.flush()
 
             status = self.backend.run(
-                self.settings.sandbox(proposer),
+                self.settings.sandbox(self.increment.state, proposer),
                 proposer_argv(
                     self.increment.brief,
                     self.settings.model,
@@ -387,7 +389,7 @@ class _Steps:
         leftover process could keep using the subscription or rewrite the
         outbox during the download. Returns whether the sandbox survives.
         """
-        name = self.settings.sandbox(proposer)
+        name = self.settings.sandbox(self.increment.state, proposer)
         try:
             _run_program(self.backend, name, program("stop"))
         except SandboxError as exc:
@@ -405,7 +407,7 @@ class _Steps:
         """Fetch what the run left (see `fetch`); refuse the token."""
         download = fetch(
             self.backend,
-            self.settings.sandbox(proposer),
+            self.settings.sandbox(self.increment.state, proposer),
             target,
             self.settings.candidates_per_proposer,
         )
@@ -804,6 +806,10 @@ class SavedState:
         renamed and the `current` link replaced. The previous generation is
         kept until the next increment has validated this one.
         """
+        # The lock `final` and later increments take: created now, so that
+        # taking it never changes a saved generation.
+        (work / "evaluation").mkdir(exist_ok=True)
+        (work / "evaluation" / ".state.lock").touch()
         write_json(work / MANIFEST, _manifest(work))
         _fsync_tree(work)
         final = self.generations / f"{number:04d}"
@@ -852,13 +858,31 @@ class SavedState:
         return older[-1] if older else None
 
     def _prune(self, keep: set[Path | None]) -> None:
-        """Delete generations not in `keep`."""
+        """Delete generations not in `keep`; never one with a final record."""
         if not self.generations.is_dir():
             return
         kept = {path.resolve() for path in keep if path is not None}
         for item in self.generations.iterdir():
-            if item.resolve() not in kept:
+            if item.resolve() not in kept and not _holds_final(item):
                 remove_tree(item)
+
+    @contextmanager
+    def evaluation_locked(self) -> Iterator[None]:
+        """Hold the saved evaluation state's lock, the one `final` takes.
+
+        So `final --state <state>/current/evaluation` and an increment
+        exclude each other; an increment also refuses a state whose ledger
+        already holds a final record.
+        """
+        current = self.current()
+        if current is None:
+            yield
+            return
+        evaluation = ExperimentState(current / "evaluation")
+        evaluation.ledger.refuse_after_final("increment")
+        with evaluation.exclusive("increment"):
+            evaluation.ledger.refuse_after_final("increment")
+            yield
 
     @contextmanager
     def exclusive(self) -> Iterator[None]:
@@ -885,14 +909,25 @@ class CorruptStateError(RuntimeError):
 
 
 def _manifest(generation: Path) -> dict[str, str]:
-    """SHA-256 of every file of a generation, by relative path."""
+    """SHA-256 of every file of a generation, by relative path (locks aside)."""
     return {
         path.relative_to(generation).as_posix(): hashlib.sha256(
             path.read_bytes()
         ).hexdigest()
         for path in sorted(generation.rglob("*"))
-        if path.is_file() and path.name != MANIFEST
+        if path.is_file()
+        and path.name != MANIFEST
+        and not path.name.endswith(".lock")
     }
+
+
+def _holds_final(generation: Path) -> bool:
+    """Whether a generation's ledger records a final evaluation."""
+    ledger = Ledger(generation / "evaluation" / "ledger.jsonl")
+    try:
+        return ledger.final_started()
+    except (OSError, ValueError):
+        return True
 
 
 def validate_generation(generation: Path) -> list[str]:

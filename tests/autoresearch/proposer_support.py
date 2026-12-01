@@ -291,7 +291,11 @@ class World:
 
     def sandbox(self, proposer: str) -> Path:
         """Working directory of one proposer's sandbox."""
-        return self.sandboxes.workdir(self.settings.sandbox(proposer))
+        return self.sandboxes.workdir(self.name(proposer))
+
+    def name(self, proposer: str) -> str:
+        """Sandbox name of one proposer of this world's state."""
+        return self.settings.sandbox(self.root / "state", proposer)
 
 
 def make_world(root: Path) -> World:

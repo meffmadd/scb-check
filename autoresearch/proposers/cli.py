@@ -2,8 +2,10 @@
 
 - `image`: fetch the ast-grep documentation and build the proposer image.
 - `increment`: run one increment (or `--count N`) from the saved state.
-- `cleanup`: delete the proposers' sandboxes; `--discard-state` also deletes
-  the saved state, ledger included.
+- `cleanup`: delete the sandboxes of a state; `--discard-state` also
+  deletes the saved state, ledger included.
+- `sandboxes`: print the sandbox names of a state (they hold a digest of
+  the state's path, so a pilot and the experiment never share one).
 - `check`: create a throwaway sandbox and check it (tools, layout, held-out
   content absent, read-only restoration, preflight, network policy).
 
@@ -45,6 +47,7 @@ from autoresearch.proposers.increment import RoundOutcome
 from autoresearch.proposers.increment import SavedState
 from autoresearch.proposers.increment import run_increment
 from autoresearch.proposers.sandbox import TOKEN_ENV
+from autoresearch.proposers.sandbox import Backend
 from autoresearch.proposers.sandbox import OpenShell
 from autoresearch.proposers.settings import DEFAULT_PROPOSERS_CONFIG
 from autoresearch.proposers.settings import ProposerSettings
@@ -252,9 +255,7 @@ def cleanup(
     """Delete the proposers' sandboxes (and, on request, the saved state)."""
     settings = load_proposer_settings(proposers)
     backend = OpenShell(settings.image_tag, POLICY)
-    names = [settings.sandbox(p) for p in settings.names]
-    for name in names:
-        backend.delete(name)
+    names = delete_sandboxes(backend, settings, state)
     removed: dict[str, object] = {"sandboxes": names}
     if discard_state:
         saved = SavedState(state)
@@ -263,6 +264,27 @@ def cleanup(
         shutil.rmtree(state, ignore_errors=True)
         removed["state"] = str(state)
     _emit(removed)
+
+
+def delete_sandboxes(
+    backend: Backend, settings: ProposerSettings, state: Path
+) -> list[str]:
+    """Delete the sandboxes of the state at `state`, and only those."""
+    names = [settings.sandbox(state, proposer) for proposer in settings.names]
+    for name in names:
+        backend.delete(name)
+    return names
+
+
+@app.command()
+def sandboxes(
+    state: StateOption = DEFAULT_STATE,
+    proposers: ProposersOption = DEFAULT_PROPOSERS_CONFIG,
+) -> None:
+    """Print the sandbox names of a state, one per line (for `openshell logs`)."""
+    settings = load_proposer_settings(proposers)
+    for proposer in settings.names:
+        typer.echo(settings.sandbox(state, proposer))
 
 
 @app.command()

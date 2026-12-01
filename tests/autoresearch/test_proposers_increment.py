@@ -24,6 +24,7 @@ from proposer_support import writes
 from typer.testing import CliRunner
 
 from autoresearch.proposers.cli import app
+from autoresearch.proposers.cli import delete_sandboxes
 from autoresearch.proposers.cli import run_increments
 from autoresearch.proposers.increment import EXIT_CAP
 from autoresearch.proposers.increment import EXIT_LIMIT
@@ -48,6 +49,10 @@ from autoresearch.proposers.sandbox import host_environment
 from autoresearch.proposers.tokenguard import TokenGuard
 from autoresearch.proposers.tokenguard import TokenLeakError
 from autoresearch.proposers.uploads import UploadRefusedError
+from autoresearch.scorer.ledger import FinalLockError
+from autoresearch.scorer.ledger import Ledger
+from autoresearch.scorer.state import ExperimentState
+from autoresearch.scorer.state import StateBusyError
 
 
 @pytest.fixture
@@ -467,12 +472,12 @@ def test_a_missing_sandbox_is_recreated_from_the_saved_state(
     world.evaluator.verdicts = {"auto-a": "accepted"}
     world.sandboxes.proposers = {"p2": writes("auto-a", notes="p2 notes")}
     run_increment(world.increment())
-    world.sandboxes.delete(world.settings.sandbox("p2"))
+    world.sandboxes.delete(world.name("p2"))
     world.sandboxes.proposers = {}
 
     run_increment(world.increment())
 
-    assert world.sandboxes.created.count(world.settings.sandbox("p2")) == 2
+    assert world.sandboxes.created.count(world.name("p2")) == 2
     sandbox = world.sandbox("p2")
     assert (sandbox / "notes.md").read_text("utf-8") == "p2 notes"
     assert (sandbox / "accepted" / "auto-a" / "rule.yml").is_file()
@@ -905,13 +910,13 @@ def test_a_sync_leaves_exactly_the_upload_whatever_a_proposer_left(
     assert sorted(p.name for p in sandbox.iterdir()) == sorted(
         [*SYNCED, OUTBOX]
     )
-    assert not list(world.sandboxes.tmp(world.settings.sandbox("p1")).iterdir())
+    assert not list(world.sandboxes.tmp(world.name("p1")).iterdir())
     assert not list(sandbox.rglob("evil*"))
     # Scratch space is kept, as the host saved it: with ordinary modes.
     kept = sandbox / "work" / "stuck" / "deep" / "file.txt"
     assert kept.read_text() == "x\n"
     assert os.access(kept.parent, os.W_OK)
-    assert world.sandboxes.created.count(world.settings.sandbox("p1")) == 1
+    assert world.sandboxes.created.count(world.name("p1")) == 1
 
 
 def test_a_sandbox_whose_sync_fails_is_recreated_from_the_saved_state(
@@ -925,7 +930,7 @@ def test_a_sandbox_whose_sync_fails_is_recreated_from_the_saved_state(
 
     run_increment(world.increment())
 
-    assert world.sandboxes.created.count(world.settings.sandbox("p1")) == 2
+    assert world.sandboxes.created.count(world.name("p1")) == 2
     assert (world.sandbox("p1") / "notes.md").read_text() == "kept"
 
 
@@ -941,7 +946,7 @@ def test_a_sandbox_that_cannot_be_synced_stops_the_increment(
         run_increment(world.increment())
 
     assert tree_digest(world.root / "state" / "current") == before
-    assert world.sandboxes.created.count(world.settings.sandbox("p1")) == 2
+    assert world.sandboxes.created.count(world.name("p1")) == 2
 
 
 def test_processes_left_by_a_run_never_touch_what_is_taken(
@@ -958,7 +963,7 @@ def test_processes_left_by_a_run_never_touch_what_is_taken(
                 rule.write_text(rule.read_text().replace("honest", "swapped"))
             (root / "notes.md").write_text("written after the run")
 
-        world.sandboxes.background[world.settings.sandbox("p1")] = keeps_writing
+        world.sandboxes.background[world.name("p1")] = keeps_writing
         return 124
 
     world.sandboxes.proposers = {"p1": detaches}
@@ -969,7 +974,7 @@ def test_processes_left_by_a_run_never_touch_what_is_taken(
     assert result["verdicts"] == {"p1-1": "trend"}
     notes = _saved(world) / "proposers" / "p1" / "notes.md"
     assert notes.read_text() == ""
-    assert world.settings.sandbox("p1") not in world.sandboxes.background
+    assert world.name("p1") not in world.sandboxes.background
 
 
 def test_a_run_whose_processes_survive_loses_its_sandbox_and_contributes_nothing(
@@ -978,7 +983,7 @@ def test_a_run_whose_processes_survive_loses_its_sandbox_and_contributes_nothing
     """A run whose processes survive loses its sandbox and contributes nothing."""
     world.sandboxes.proposers = {"p1": writes(notes="first")}
     run_increment(world.increment())
-    name = world.settings.sandbox("p1")
+    name = world.name("p1")
 
     def stubborn(workdir: Path, token: str, emit: Callable[[str], None]) -> int:  # noqa: ARG001
         write_candidate(workdir / "outbox" / "1", "auto-late")
@@ -1038,3 +1043,67 @@ def test_a_damaged_saved_generation_stops_the_next_increment(
 
     assert _generations(world) == ["0001", "0002"]
     assert tree_digest(world.root / "state") == before
+
+
+def test_an_increment_and_the_final_evaluation_exclude_each_other(
+    world: World,
+) -> None:
+    """An increment and the final evaluation exclude each other."""
+    world.sandboxes.proposers = {"p1": writes("auto-a")}
+    run_increment(world.increment())
+    before = tree_digest(world.root / "state" / "current")
+    evaluation = ExperimentState(_saved(world) / "evaluation")
+
+    with (
+        evaluation.exclusive("final evaluation"),
+        pytest.raises(StateBusyError),
+    ):
+        run_increment(world.increment())
+
+    assert tree_digest(world.root / "state" / "current") == before
+
+
+def test_a_state_whose_ledger_holds_a_final_record_is_refused(
+    world: World,
+) -> None:
+    """A state whose ledger holds a final record is refused."""
+    world.sandboxes.proposers = {"p1": writes("auto-a")}
+    run_increment(world.increment())
+    Ledger(_saved(world) / "evaluation" / "ledger.jsonl").append(
+        [{"kind": "final-start"}]
+    )
+
+    with pytest.raises(FinalLockError):
+        run_increment(world.increment())
+
+
+def test_a_generation_with_a_final_record_is_never_deleted(
+    world: World,
+) -> None:
+    """A generation with a final record is never deleted."""
+    for rule in ("auto-a", "auto-b"):
+        world.sandboxes.proposers = {"p1": writes(rule)}
+        run_increment(world.increment())
+    first = world.root / "state" / "generations" / "0001"
+    Ledger(first / "evaluation" / "ledger.jsonl").append([{"kind": "final"}])
+
+    run_increment(world.increment())
+
+    assert _generations(world) == ["0001", "0002", "0003"]
+
+
+def test_a_pilot_state_neither_uses_nor_deletes_the_experiments_sandboxes(
+    world: World,
+) -> None:
+    """A pilot state neither uses nor deletes the experiment's sandboxes."""
+    run_increment(world.increment())
+    experiment = set(world.sandboxes.sandboxes)
+    pilot = world.root / "pilot"
+
+    run_increment(world.increment(state=pilot))
+    piloted = set(world.sandboxes.sandboxes) - experiment
+    deleted = delete_sandboxes(world.sandboxes, world.settings, pilot)
+
+    assert len(piloted) == len(experiment) == 3
+    assert set(deleted) == piloted
+    assert set(world.sandboxes.sandboxes) == experiment

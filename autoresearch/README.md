@@ -334,13 +334,16 @@ and 4 use the subscription token; step 7 revokes it.
    Before discarding, read the transcript under
    `autoresearch/out/pilot/current/transcripts/` (or
    `autoresearch/out/pilot/attempts/` if the increment did not finish) and
-   the sandbox log
-   (`openshell logs autoresearch-p1`): the run must have reached the API,
-   and the log lists any endpoint the policy denied.
+   the sandbox log: the run must have reached the API, the log lists any
+   endpoint the policy denied, and the transcript must show no web tool
+   (see [A pilot](#a-pilot)). The pilot's sandbox is its own: sandbox names
+   hold a digest of the state's path, so the pilot neither uses nor deletes
+   the experiment's sandboxes.
 
    ```bash
    sed 's/^proposers = 3/proposers = 1/' autoresearch/proposers.toml > /tmp/pilot.toml
    uv run python -m autoresearch.proposers increment --proposers /tmp/pilot.toml --state autoresearch/out/pilot
+   openshell logs "$(uv run python -m autoresearch.proposers sandboxes --proposers /tmp/pilot.toml --state autoresearch/out/pilot)"
    uv run python -m autoresearch.proposers cleanup --proposers /tmp/pilot.toml --state autoresearch/out/pilot --discard-state
    ```
 
@@ -471,6 +474,7 @@ check fails.
 ```bash
 uv run python -m autoresearch.proposers increment                 # one increment
 uv run python -m autoresearch.proposers increment --count 5 --cap 120
+uv run python -m autoresearch.proposers sandboxes                 # their names
 uv run python -m autoresearch.proposers cleanup                   # delete the sandboxes
 uv run python -m autoresearch.proposers cleanup --discard-state --state DIR
 ```
@@ -513,16 +517,22 @@ previous generation is kept until the next increment has checked the
 current one against its manifest; if that check fails (a crash lost part
 of it), the increment stops, deletes nothing and names the previous
 generation, to which `current` can be pointed by hand.
-The run record is written by the first increment; a later increment refuses
+An increment holds the lock of the saved evaluation state, the one `final`
+takes, from start to end, so the two never run at the same time; it refuses
+a state whose ledger holds a final record, and it never deletes a
+generation that holds one. The run record is written by the first increment; a later increment refuses
 to run when the image, versions, model, effort or any of those files differ.
 The final evaluation, run once by the experimenter, reads the evaluation
 state: `final --state autoresearch/out/proposers/current/evaluation`.
 
 ### Sandboxes
 
-One long-lived sandbox per proposer (`autoresearch-p1` ...), created from the
-image when missing, so a lost sandbox is recreated from the saved state. The
-layout, a contract with the brief:
+One long-lived sandbox per proposer, created from the image when missing,
+so a lost sandbox is recreated from the saved state. Its name is
+`<prefix>-<digest>-p<n>`, where the digest comes from the state's absolute
+path (`sandboxes --state DIR` prints them): two states, such as a pilot and
+the experiment, never share a sandbox, and `cleanup --state DIR` deletes
+only that state's. The layout, a contract with the brief:
 
 | Path in sandbox | Contents | Writable by proposer |
 |---|---|---|
@@ -622,13 +632,14 @@ experimenter's step:
 sed 's/^proposers = 3/proposers = 1/' autoresearch/proposers.toml > /tmp/pilot.toml
 export CLAUDE_CODE_OAUTH_TOKEN=...   # from `claude setup-token`, in this shell only
 uv run python -m autoresearch.proposers increment --proposers /tmp/pilot.toml --state autoresearch/out/pilot
+openshell logs "$(uv run python -m autoresearch.proposers sandboxes --proposers /tmp/pilot.toml --state autoresearch/out/pilot)"
 uv run python -m autoresearch.proposers cleanup --proposers /tmp/pilot.toml --state autoresearch/out/pilot --discard-state
 ```
 
 It shows what the script cannot show without a token: that Claude Code
 accepts the token in the sandbox, reaches the API under the policy with
-non-essential traffic disabled (the sandbox log, `openshell logs
-autoresearch-p1`, lists any denied endpoint), how a subscription-limit error
+non-essential traffic disabled (the sandbox log lists any denied endpoint),
+how a subscription-limit error
 looks in the transcript, and the time a run takes.
 
 In the pilot's transcript, confirm that no web tool was available or used:
