@@ -1,0 +1,286 @@
+"""Command-line entry: `uv run python -m autoresearch.proposers COMMAND`.
+
+- `image`: fetch the ast-grep documentation and build the proposer image.
+- `increment`: run one increment (or `--count N`) from the saved state.
+- `cleanup`: delete the proposers' sandboxes; `--discard-state` also deletes
+  the saved state, ledger included.
+- `check`: create a throwaway sandbox and check it (tools, layout, held-out
+  content absent, read-only restoration, preflight, network policy).
+
+Exit status: 0 done, 2 an error (nothing saved), 3 the candidate cap is
+reached, 75 a proposer hit the subscription limit (nothing saved; run again
+later).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+from collections.abc import Callable
+from pathlib import Path
+from typing import Annotated
+
+import typer
+
+from autoresearch.proposers.check import check_sandbox
+from autoresearch.proposers.image import DEFAULT_BUILD
+from autoresearch.proposers.image import DEFAULT_DOCS
+from autoresearch.proposers.image import POLICY
+from autoresearch.proposers.image import build_context
+from autoresearch.proposers.image import build_image
+from autoresearch.proposers.image import docs_dir
+from autoresearch.proposers.image import fetch_docs
+from autoresearch.proposers.increment import BRIEF
+from autoresearch.proposers.increment import DEFAULT_STATE
+from autoresearch.proposers.increment import EXIT_CAP
+from autoresearch.proposers.increment import EXIT_LIMIT
+from autoresearch.proposers.increment import CapReachedError
+from autoresearch.proposers.increment import Increment
+from autoresearch.proposers.increment import LimitReachedError
+from autoresearch.proposers.increment import Redactor
+from autoresearch.proposers.increment import RoundOutcome
+from autoresearch.proposers.increment import SavedState
+from autoresearch.proposers.increment import run_increment
+from autoresearch.proposers.sandbox import OpenShell
+from autoresearch.proposers.settings import DEFAULT_PROPOSERS_CONFIG
+from autoresearch.proposers.settings import ProposerSettings
+from autoresearch.proposers.settings import load_proposer_settings
+from autoresearch.proposers.uploads import held_out_digests
+from autoresearch.proposers.uploads import visible_sources
+from autoresearch.scorer.roles import DEFAULT_DATA
+from autoresearch.scorer.roles import DataLayout
+from autoresearch.scorer.rounds import run_round
+from autoresearch.scorer.settings import DEFAULT_CONFIG
+from autoresearch.scorer.settings import Settings
+from autoresearch.scorer.settings import load_settings
+from autoresearch.scorer.splits import DEFAULT_SPLIT_FILE
+from autoresearch.scorer.state import ExperimentState
+from scb_check.logging import configure_logging
+
+TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN"  # noqa: S105 - the variable name
+
+app = typer.Typer(
+    add_completion=False,
+    no_args_is_help=True,
+    help="Sandboxed Claude proposers for the autoresearch experiment (#41).",
+)
+
+StateOption = Annotated[
+    Path, typer.Option("--state", help="Saved proposer state (gitignored).")
+]
+DataOption = Annotated[
+    Path, typer.Option("--data", help="Role stores and manifests (gitignored).")
+]
+ProposersOption = Annotated[
+    Path,
+    typer.Option("--proposers", help="Proposer settings (proposers.toml)."),
+]
+
+
+@app.command()
+def image(
+    data: DataOption = DEFAULT_DATA,
+    proposers: ProposersOption = DEFAULT_PROPOSERS_CONFIG,
+) -> None:
+    """Fetch the ast-grep documentation and build the proposer image."""
+    settings = load_proposer_settings(proposers)
+    docs = fetch_docs(DEFAULT_DOCS, settings)
+    context = build_context(
+        DEFAULT_BUILD, settings, DataLayout(data), Path.cwd()
+    )
+    build_image(context, settings)
+    backend = OpenShell(settings.image_tag, POLICY)
+    _emit(
+        {
+            "image": settings.image_tag,
+            "image_id": backend.image_id(),
+            "docs": str(docs),
+        }
+    )
+
+
+@app.command()
+def increment(  # noqa: PLR0913 - CLI options
+    count: Annotated[
+        int, typer.Option("--count", min=1, help="Increments to run in a row.")
+    ] = 1,
+    cap: Annotated[
+        int | None,
+        typer.Option(
+            "--cap",
+            min=1,
+            help="Refuse to start once this many candidates were evaluated.",
+        ),
+    ] = None,
+    state: StateOption = DEFAULT_STATE,
+    data: DataOption = DEFAULT_DATA,
+    settings: Annotated[
+        Path,
+        typer.Option("--settings", help="Scorer thresholds (config.toml)."),
+    ] = DEFAULT_CONFIG,
+    splits: Annotated[
+        Path, typer.Option("--splits", help="Split file (splits.toml).")
+    ] = DEFAULT_SPLIT_FILE,
+    proposers: ProposersOption = DEFAULT_PROPOSERS_CONFIG,
+) -> None:
+    """Run increments from the saved state: sync, propose, evaluate, save."""
+    configure_logging(0)
+    token = os.environ.get(TOKEN_ENV, "")
+    if not token:
+        typer.echo(
+            f"error: set {TOKEN_ENV} (created with `claude setup-token`)",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+    redact = Redactor(token)
+    try:
+        make = _increment_factory(
+            state, DataLayout(data), settings, splits, proposers, token, cap
+        )
+    except (OSError, ValueError, RuntimeError) as exc:
+        typer.echo(f"error: {redact.text(str(exc))}", err=True)
+        raise typer.Exit(code=2) from exc
+    raise typer.Exit(code=run_increments(make, count, token))
+
+
+def run_increments(
+    make: Callable[[], Increment], count: int, token: str
+) -> int:
+    """Run up to `count` increments; return the exit status (see module doc)."""
+    redact = Redactor(token)
+    for _ in range(count):
+        try:
+            summary = run_increment(make())
+        except LimitReachedError as exc:
+            typer.echo(f"subscription limit: {redact.text(str(exc))}", err=True)
+            return EXIT_LIMIT
+        except CapReachedError as exc:
+            typer.echo(f"cap reached: {exc}", err=True)
+            return EXIT_CAP
+        except (OSError, ValueError, RuntimeError) as exc:
+            typer.echo(
+                f"error: {redact.text(str(exc))}; the saved state is unchanged",
+                err=True,
+            )
+            return 2
+        typer.echo(redact.text(json.dumps(summary, default=str)))
+    return 0
+
+
+def _increment_factory(  # noqa: PLR0913 - the inputs of an increment
+    state: Path,
+    data: DataLayout,
+    settings_path: Path,
+    splits: Path,
+    proposers: Path,
+    token: str,
+    cap: int | None,
+) -> Callable[[], Increment]:
+    settings = load_proposer_settings(proposers)
+    scorer = load_settings(settings_path)
+    backend = OpenShell(settings.image_tag, POLICY)
+    docs = docs_dir(DEFAULT_DOCS, settings)
+    sources = visible_sources(data, docs)
+    forbidden = held_out_digests(data)
+    record = run_record(settings, scorer, splits, backend.image_id())
+    brief = BRIEF.read_text("utf-8")
+
+    def evaluate(candidates: Path, evaluation: Path) -> RoundOutcome:
+        result = run_round(
+            candidates, data, ExperimentState(evaluation), scorer, splits
+        )
+        return RoundOutcome(result["verdicts"], result["evaluated_total"])
+
+    def make() -> Increment:
+        return Increment(
+            state=state,
+            backend=backend,
+            evaluate=evaluate,
+            settings=settings,
+            sources=sources,
+            forbidden=forbidden,
+            token=token,
+            run_record=record,
+            brief=brief,
+            cap=cap,
+            log=lambda message: typer.echo(message, err=True),
+        )
+
+    return make
+
+
+def run_record(
+    settings: ProposerSettings, scorer: Settings, splits: Path, image_id: str
+) -> dict[str, str]:
+    """What a run depends on; an increment refuses a state recorded otherwise."""
+    return {
+        "image": settings.image_tag,
+        "image_id": image_id,
+        "claude_code_version": settings.claude_code_version,
+        "scb_check_commit": settings.scb_check_commit,
+        "model": settings.model,
+        "effort": settings.effort,
+        "proposers_config_sha256": settings.sha256,
+        "scorer_config_sha256": scorer.sha256,
+        "split_sha256": hashlib.sha256(splits.read_bytes()).hexdigest(),
+        "brief_sha256": hashlib.sha256(BRIEF.read_bytes()).hexdigest(),
+        "evaluation_ledger": "evaluation/ledger.jsonl",
+    }
+
+
+@app.command()
+def cleanup(
+    state: StateOption = DEFAULT_STATE,
+    proposers: ProposersOption = DEFAULT_PROPOSERS_CONFIG,
+    discard_state: Annotated[  # noqa: FBT002 - a CLI flag
+        bool,
+        typer.Option(
+            "--discard-state",
+            help="Also delete the saved state, its ledger and transcripts.",
+        ),
+    ] = False,
+) -> None:
+    """Delete the proposers' sandboxes (and, on request, the saved state)."""
+    settings = load_proposer_settings(proposers)
+    backend = OpenShell(settings.image_tag, POLICY)
+    names = [settings.sandbox(p) for p in settings.names]
+    for name in names:
+        backend.delete(name)
+    removed: dict[str, object] = {"sandboxes": names}
+    if discard_state:
+        saved = SavedState(state)
+        with saved.exclusive():
+            pass
+        shutil.rmtree(state, ignore_errors=True)
+        removed["state"] = str(state)
+    _emit(removed)
+
+
+@app.command()
+def check(
+    data: DataOption = DEFAULT_DATA,
+    proposers: ProposersOption = DEFAULT_PROPOSERS_CONFIG,
+    keep: Annotated[  # noqa: FBT002 - a CLI flag
+        bool, typer.Option("--keep", help="Keep the check sandbox afterwards.")
+    ] = False,
+) -> None:
+    """Create a throwaway sandbox from the image and check it."""
+    configure_logging(0)
+    settings = load_proposer_settings(proposers)
+    layout = DataLayout(data)
+    result = check_sandbox(
+        OpenShell(settings.image_tag, POLICY),
+        settings,
+        visible_sources(layout, docs_dir(DEFAULT_DOCS, settings)),
+        held_out_digests(layout),
+        keep=keep,
+    )
+    _emit(result)
+    if not result["ok"]:
+        raise typer.Exit(code=1)
+
+
+def _emit(data: object) -> None:
+    typer.echo(json.dumps(data, indent=2, default=str))

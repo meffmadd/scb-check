@@ -1,0 +1,602 @@
+"""One increment: sync the saved state into the sandboxes, run the proposers, evaluate.
+
+The saved state is a directory of generations:
+
+    <state>/
+      current -> generations/NNNN     the saved state (a symbolic link)
+      generations/NNNN/
+        run.json                      run record: image, versions, model, effort, digests
+        progress.json                 increments, candidates evaluated, accepted, dry streak
+        history.jsonl                 every submitted candidate with its verdict
+        proposers/<p>/notes.md        private notes of one proposer
+        proposers/<p>/work/           its scratch space
+        evaluation/                   #40's state: ledger.jsonl, rules/, verdicts/
+        transcripts/increment-NNNN/<p>.jsonl
+      attempts/increment-NNNN-<time>-<id>/<p>.jsonl   transcripts as they stream in
+      .lock
+
+An increment works on a copy of the current generation and replaces the
+`current` link only after #40's round evaluation and every other step have
+completed. Any failure, interruption or subscription-limit error discards the
+copy, so the saved state stays byte-identical and the next increment starts
+from it. Transcripts are streamed to `attempts/` as runs proceed; a completed
+increment moves them into its generation, a failed one leaves them there.
+
+The script never calls #40's final evaluation.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import uuid
+from collections.abc import Callable
+from collections.abc import Iterator
+from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from dataclasses import asdict
+from dataclasses import dataclass
+from datetime import UTC
+from datetime import datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any
+
+from autoresearch.proposers import layout as sandbox
+from autoresearch.proposers.sandbox import Backend
+from autoresearch.proposers.sandbox import SandboxError
+from autoresearch.proposers.settings import ProposerSettings
+from autoresearch.proposers.uploads import ProposerFiles
+from autoresearch.proposers.uploads import Sources
+from autoresearch.proposers.uploads import guard
+from autoresearch.proposers.uploads import stage
+from autoresearch.scorer.store import write_bytes
+from autoresearch.scorer.store import write_json
+
+DEFAULT_STATE = Path("autoresearch/out/proposers")
+BRIEF = Path(__file__).resolve().parent / "brief.md"
+EXIT_CAP = 3
+EXIT_LIMIT = 75
+REDACTED = "[redacted]"
+_CANDIDATE = re.compile(r"[1-9][0-9]*")
+_LIMIT = re.compile(
+    r"(usage|rate|session|weekly|5-hour|five-hour) limit|hit your limit"
+    r"|limit (reached|will reset|resets)|out of (extra )?usage",
+    flags=re.IGNORECASE,
+)
+# The token arrives on standard input and lives only in the run's
+# environment. HOME and the configuration directory are fresh per run, so a
+# proposer starts without memory other than notes.md.
+PROPOSER_SCRIPT = (
+    "IFS= read -r CLAUDE_CODE_OAUTH_TOKEN || true; "
+    "export CLAUDE_CODE_OAUTH_TOKEN; "
+    "export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1; "
+    'home=$(mktemp -d); export HOME="$home" CLAUDE_CONFIG_DIR="$home/.claude"; '
+    'exec claude -p "$1" --model "$2" --effort "$3" '
+    "--dangerously-skip-permissions --no-session-persistence "
+    "--output-format stream-json --verbose < /dev/null"
+)
+PREPARE = ("preflight", "--prepare")
+
+
+class LimitReachedError(RuntimeError):
+    """A proposer run hit the subscription limit; the increment was discarded."""
+
+
+class CapReachedError(RuntimeError):
+    """The total of evaluated candidates has reached the cap."""
+
+
+class RunRecordError(ValueError):
+    """The image, versions, model or settings differ from the run record."""
+
+
+@dataclass(frozen=True, slots=True)
+class RoundOutcome:
+    """What the increment needs from #40's round evaluation."""
+
+    verdicts: Mapping[str, str]
+    evaluated_total: int
+
+
+type Evaluator = Callable[[Path, Path], RoundOutcome]
+"""Evaluate a folder of candidate folders against an evaluation state directory."""
+
+
+@dataclass(frozen=True, slots=True)
+class Progress:
+    """Counts after the last completed increment."""
+
+    increments: int = 0
+    evaluated_total: int = 0
+    accepted_total: int = 0
+    increments_without_acceptance: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class Increment:
+    """Everything one increment needs; the sandboxes and evaluation are seams."""
+
+    state: Path
+    backend: Backend
+    evaluate: Evaluator
+    settings: ProposerSettings
+    sources: Sources
+    forbidden: frozenset[str]
+    token: str
+    run_record: Mapping[str, str]
+    brief: str
+    cap: int | None = None
+    log: Callable[[str], None] = lambda _message: None
+
+
+def run_increment(increment: Increment) -> dict[str, Any]:
+    """Run one increment from the saved state; see the module doc."""
+    if not increment.token:
+        raise ValueError("the subscription token is empty")
+    saved = SavedState(increment.state)
+    with saved.exclusive():
+        saved.recover()
+        current = saved.current()
+        progress = read_progress(current)
+        if (
+            increment.cap is not None
+            and progress.evaluated_total >= increment.cap
+        ):
+            raise CapReachedError(
+                f"{progress.evaluated_total} candidates evaluated, cap "
+                f"{increment.cap}: no increment started"
+            )
+        _check_run_record(current, increment.run_record)
+        number = progress.increments + 1
+        work = saved.begin()
+        try:
+            summary = _Steps(increment, work, number, progress).run()
+            saved.commit(work, number)
+        except BaseException:
+            shutil.rmtree(work, ignore_errors=True)
+            raise
+        shutil.rmtree(summary.pop("attempt"), ignore_errors=True)
+        return summary
+
+
+class _Steps:
+    """The steps of one increment, on the working copy `work`."""
+
+    def __init__(
+        self,
+        increment: Increment,
+        work: Path,
+        number: int,
+        progress: Progress,
+    ) -> None:
+        self.increment = increment
+        self.settings = increment.settings
+        self.backend = increment.backend
+        self.work = work
+        self.number = number
+        self.progress = progress
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+        self.attempt = (
+            increment.state
+            / "attempts"
+            / f"increment-{number:04d}-{stamp}-{uuid.uuid4().hex[:6]}"
+        )
+
+    def run(self) -> dict[str, Any]:
+        names = self.settings.names
+        with TemporaryDirectory(prefix="autoresearch-increment-") as scratch:
+            root = Path(scratch)
+            self.increment.log(f"increment {self.number}: syncing sandboxes")
+            self.sync(root / "stage")
+            self.increment.log(f"increment {self.number}: running proposers")
+            runs = self.run_proposers()
+            if limited := sorted(p for p, run in runs.items() if run.limited):
+                raise LimitReachedError(
+                    f"proposer(s) {', '.join(limited)} hit the subscription "
+                    "limit; the increment was discarded. Run it again later."
+                )
+            self.increment.log(f"increment {self.number}: collecting outboxes")
+            downloads = {
+                p: self.download(p, root / "downloads" / p) for p in names
+            }
+            candidates = root / "candidates"
+            taken = self.collect(downloads, candidates)
+            self.increment.log(
+                f"increment {self.number}: evaluating {len(taken)} candidate(s)"
+            )
+            outcome = self.increment.evaluate(
+                candidates, self.work / "evaluation"
+            )
+            self.save(downloads, taken, outcome)
+        return self.summary(runs, taken, outcome)
+
+    # -- sync ---------------------------------------------------------------
+
+    def sync(self, staging: Path) -> None:
+        """Stage and guard every upload, then bring each sandbox up to date."""
+        staged = {
+            proposer: stage(
+                staging / proposer,
+                self.increment.sources,
+                ProposerFiles(
+                    accepted=self.work / "evaluation" / "rules",
+                    history=self.work / "history.jsonl",
+                    notes=self.proposer_dir(proposer) / sandbox.NOTES,
+                    work=self.proposer_dir(proposer) / sandbox.WORK,
+                ),
+            )
+            for proposer in self.settings.names
+        }
+        guard(staged.values(), self.increment.forbidden)
+        for proposer, folder in staged.items():
+            name = self.settings.sandbox(proposer)
+            if not self.backend.exists(name):
+                self.increment.log(f"creating sandbox {name}")
+                self.backend.create(name)
+            sync_sandbox(self.backend, name, folder)
+
+    def proposer_dir(self, proposer: str) -> Path:
+        return self.work / "proposers" / proposer
+
+    # -- run ----------------------------------------------------------------
+
+    def run_proposers(self) -> dict[str, _Run]:
+        """Start every proposer at once and wait for all of them."""
+        self.attempt.mkdir(parents=True)
+        names = self.settings.names
+        with ThreadPoolExecutor(max_workers=len(names)) as pool:
+            futures = {p: pool.submit(self.run_proposer, p) for p in names}
+            return {p: future.result() for p, future in futures.items()}
+
+    def run_proposer(self, proposer: str) -> _Run:
+        redact = Redactor(self.increment.token)
+        limited = False
+        with (self.attempt / f"{proposer}.jsonl").open(
+            "w", encoding="utf-8"
+        ) as transcript:
+
+            def on_line(line: str) -> None:
+                nonlocal limited
+                limited = limited or is_limit_error(line)
+                transcript.write(redact.text(line))
+                transcript.flush()
+
+            status = self.backend.run(
+                self.settings.sandbox(proposer),
+                proposer_argv(
+                    self.increment.brief,
+                    self.settings.model,
+                    self.settings.effort,
+                ),
+                stdin=self.increment.token.encode("utf-8") + b"\n",
+                timeout=self.settings.run_minutes * 60,
+                on_line=on_line,
+            )
+        return _Run(status=status, limited=limited)
+
+    # -- collect ------------------------------------------------------------
+
+    def download(self, proposer: str, target: Path) -> Path:
+        """Download outbox, notes and scratch space; drop links; redact the token."""
+        name = self.settings.sandbox(proposer)
+        target.mkdir(parents=True)
+        for path in (sandbox.OUTBOX, sandbox.NOTES, sandbox.WORK):
+            self.backend.download(name, path, target / path)
+        sanitize(target, Redactor(self.increment.token))
+        return target
+
+    def collect(
+        self, downloads: Mapping[str, Path], candidates: Path
+    ) -> list[_Taken]:
+        """Take up to the configured number of candidates per proposer, by number."""
+        candidates.mkdir()
+        taken = []
+        for proposer, folder in downloads.items():
+            outbox = folder / sandbox.OUTBOX
+            numbered = sorted(
+                (int(item.name), item)
+                for item in (outbox.iterdir() if outbox.is_dir() else ())
+                if item.is_dir() and _CANDIDATE.fullmatch(item.name)
+            )
+            for number, source in numbered[
+                : self.settings.candidates_per_proposer
+            ]:
+                name = f"{proposer}-{number}"
+                shutil.copytree(source, candidates / name)
+                rule = source / "rule.yml"
+                taken.append(
+                    _Taken(
+                        name=name,
+                        proposer=proposer,
+                        number=number,
+                        rule=rule.read_text("utf-8", errors="replace")
+                        if rule.is_file()
+                        else None,
+                    )
+                )
+        return taken
+
+    # -- save ---------------------------------------------------------------
+
+    def save(
+        self,
+        downloads: Mapping[str, Path],
+        taken: list[_Taken],
+        outcome: RoundOutcome,
+    ) -> None:
+        history = self.work / "history.jsonl"
+        lines = [
+            json.dumps(
+                {
+                    "increment": self.number,
+                    "proposer": item.proposer,
+                    "candidate": item.number,
+                    "rule": item.rule,
+                    "verdict": outcome.verdicts[item.name],
+                },
+                sort_keys=True,
+            )
+            + "\n"
+            for item in taken
+        ]
+        old = history.read_bytes() if history.is_file() else b""
+        write_bytes(history, old + "".join(lines).encode("utf-8"))
+        for proposer, folder in downloads.items():
+            target = self.proposer_dir(proposer)
+            shutil.rmtree(target, ignore_errors=True)
+            target.mkdir(parents=True)
+            notes = folder / sandbox.NOTES
+            write_bytes(
+                target / sandbox.NOTES,
+                notes.read_bytes() if notes.is_file() else b"",
+            )
+            work = folder / sandbox.WORK
+            if work.is_dir():
+                shutil.copytree(work, target / sandbox.WORK)
+            else:
+                (target / sandbox.WORK).mkdir()
+        transcripts = self.work / "transcripts" / f"increment-{self.number:04d}"
+        shutil.copytree(self.attempt, transcripts)
+        accepted = accepted_count(self.work / "evaluation")
+        fresh = accepted - self.progress.accepted_total
+        write_json(
+            self.work / "progress.json",
+            asdict(
+                Progress(
+                    increments=self.number,
+                    evaluated_total=outcome.evaluated_total,
+                    accepted_total=accepted,
+                    increments_without_acceptance=0
+                    if fresh > 0
+                    else self.progress.increments_without_acceptance + 1,
+                )
+            ),
+        )
+        write_json(self.work / "run.json", dict(self.increment.run_record))
+
+    def summary(
+        self,
+        runs: Mapping[str, _Run],
+        taken: list[_Taken],
+        outcome: RoundOutcome,
+    ) -> dict[str, Any]:
+        progress = read_progress(self.work)
+        return {
+            "increment": self.number,
+            "evaluated_total": progress.evaluated_total,
+            "accepted_total": progress.accepted_total,
+            "increments_without_acceptance": progress.increments_without_acceptance,
+            "runs": {p: run.status for p, run in runs.items()},
+            "verdicts": {
+                item.name: outcome.verdicts[item.name] for item in taken
+            },
+            "attempt": self.attempt,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class _Run:
+    status: int
+    limited: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _Taken:
+    name: str
+    proposer: str
+    number: int
+    rule: str | None
+
+
+def sync_sandbox(backend: Backend, name: str, staged: Path) -> None:
+    """Upload a guarded, staged folder and move it into place; prepare preflight."""
+    backend.upload(name, staged)
+    for argv in (("sh", "-c", sandbox.SYNC_SCRIPT), PREPARE):
+        status = backend.run(name, argv)
+        if status != 0:
+            raise SandboxError(
+                f"{argv[0]} in sandbox {name} exited with {status}"
+            )
+
+
+def proposer_argv(brief: str, model: str, effort: str) -> tuple[str, ...]:
+    """The headless Claude run of one proposer; the token comes on stdin."""
+    return ("sh", "-c", PROPOSER_SCRIPT, "proposer", brief, model, effort)
+
+
+def is_limit_error(line: str) -> bool:
+    """Whether a transcript line reports a subscription or rate limit.
+
+    Checked are the run's final `result` message when it is an error, and
+    any line that is not JSON (Claude's own error output).
+    """
+    try:
+        message = json.loads(line)
+    except json.JSONDecodeError:
+        return bool(_LIMIT.search(line))
+    if not isinstance(message, dict) or message.get("type") != "result":
+        return False
+    failed = message.get("is_error") or str(
+        message.get("subtype", "")
+    ).startswith("error")
+    text = f"{message.get('result', '')} {message.get('subtype', '')}"
+    return bool(failed and _LIMIT.search(text))
+
+
+@dataclass(frozen=True, slots=True)
+class Redactor:
+    """Replaces the token wherever it appears."""
+
+    token: str
+
+    def text(self, value: str) -> str:
+        """`value` with every occurrence of the token replaced."""
+        return value.replace(self.token, REDACTED)
+
+    def data(self, value: bytes) -> bytes:
+        """`value` with every occurrence of the token replaced."""
+        return value.replace(self.token.encode("utf-8"), REDACTED.encode())
+
+
+def sanitize(root: Path, redact: Redactor) -> None:
+    """Keep only folders and regular files below `root`; redact the token in files."""
+    for directory, folders, names in os.walk(root):
+        here = Path(directory)
+        for name in [*folders, *names]:
+            path = here / name
+            if path.is_symlink() or not (path.is_dir() or path.is_file()):
+                path.unlink()
+                if name in folders:
+                    folders.remove(name)
+            elif path.is_file():
+                data = path.read_bytes()
+                cleaned = redact.data(data)
+                if cleaned != data:
+                    path.write_bytes(cleaned)
+
+
+def read_progress(generation: Path | None) -> Progress:
+    """The progress of a generation; zero for none."""
+    if generation is None or not (generation / "progress.json").is_file():
+        return Progress()
+    data = json.loads((generation / "progress.json").read_text("utf-8"))
+    return Progress(**data)
+
+
+def accepted_count(evaluation: Path) -> int:
+    """Accepted auto rules in an evaluation state."""
+    rules = evaluation / "rules"
+    if not rules.is_dir():
+        return 0
+    return sum(
+        1
+        for item in rules.iterdir()
+        if item.is_dir() and not item.name.startswith(".")
+    )
+
+
+def _check_run_record(current: Path | None, record: Mapping[str, str]) -> None:
+    if current is None or not (current / "run.json").is_file():
+        return
+    saved = json.loads((current / "run.json").read_text("utf-8"))
+    if differ := sorted(
+        key for key in {*saved, *record} if saved.get(key) != record.get(key)
+    ):
+        raise RunRecordError(
+            f"the run record differs in {', '.join(differ)}: this state was "
+            "run with another image, version, model, effort or settings; "
+            "restore them or start a new state"
+        )
+
+
+def files_digest(*paths: Path) -> str:
+    """SHA-256 over the bytes of `paths`, in order."""
+    digest = hashlib.sha256()
+    for path in paths:
+        digest.update(path.read_bytes() + b"\0")
+    return digest.hexdigest()
+
+
+class SavedState:
+    """The generations of a state directory and its `current` link."""
+
+    def __init__(self, root: Path) -> None:
+        """Address the state at `root`; nothing is created yet."""
+        self.root = root.absolute()
+        self.generations = self.root / "generations"
+        self.link = self.root / "current"
+
+    def current(self) -> Path | None:
+        """The saved generation, or `None` before the first increment."""
+        return self.link.resolve() if self.link.is_symlink() else None
+
+    def begin(self) -> Path:
+        """A working copy of the saved generation (or an empty one)."""
+        self.generations.mkdir(parents=True, exist_ok=True)
+        work = self.generations / f".next-{uuid.uuid4().hex}"
+        current = self.current()
+        if current is None:
+            work.mkdir()
+            return work
+
+        def copy(source: str, target: str) -> None:
+            # Transcripts are written once and never changed: share them.
+            if Path(source).relative_to(current).parts[0] == "transcripts":
+                os.link(source, target)
+            else:
+                shutil.copy2(source, target)
+
+        shutil.copytree(current, work, symlinks=True, copy_function=copy)
+        return work
+
+    def commit(self, work: Path, number: int) -> Path:
+        """Make `work` the saved generation: one atomic replacement of the link."""
+        final = self.generations / f"{number:04d}"
+        shutil.rmtree(final, ignore_errors=True)
+        work.rename(final)
+        temporary = self.root / f".current-{uuid.uuid4().hex}"
+        temporary.symlink_to(Path("generations") / final.name)
+        temporary.replace(self.link)
+        _fsync_directory(self.root)
+        self.recover()
+        return final
+
+    def recover(self) -> None:
+        """Delete every generation that is not the saved one."""
+        current = self.current()
+        if self.generations.is_dir():
+            for item in self.generations.iterdir():
+                if item.resolve() != current:
+                    shutil.rmtree(item, ignore_errors=True)
+        for item in self.root.glob(".current-*"):
+            item.unlink(missing_ok=True)
+
+    @contextmanager
+    def exclusive(self) -> Iterator[None]:
+        """One increment per state at a time; a second one fails at once."""
+        self.root.mkdir(parents=True, exist_ok=True)
+        with (self.root / ".lock").open("a") as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise RuntimeError(
+                    f"another increment is using {self.root}"
+                ) from exc
+            try:
+                yield
+            finally:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def _fsync_directory(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)

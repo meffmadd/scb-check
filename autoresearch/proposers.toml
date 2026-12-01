@@ -1,0 +1,29 @@
+# Settings of the proposer increments (#41). Their SHA-256 is part of the
+# run record; an increment refuses to run when they changed mid-experiment.
+
+[run]
+# Proposers per increment, each in its own sandbox.
+proposers = 3
+# Candidates taken per proposer per increment, in the order of their number.
+candidates_per_proposer = 5
+# Time limit of one proposer run.
+run_minutes = 30
+model = "claude-opus-5-5"
+effort = "high"
+
+[image]
+# Local image tag; the image ID is recorded in the run record.
+tag = "autoresearch-proposer:1"
+# Claude Code, from the npm registry's native Linux packages, checked by
+# their published SHA-512 integrity.
+claude_code_version = "2.1.330"
+claude_code_sha512_arm64 = "V4yanAY5EA5UpwwRPtjSfqDbNqAlUJeVn3NYZw2AgmRHjdpSsLtHAzbxRXfkAnbjwTXzE0uedjQxUY02ARPcsA=="
+claude_code_sha512_x64 = "9Gn+V7DtJ8M1nztP9CeDVl9g3RtrepI7rOFTyPRRnZe8D6zebIHKmC7OvBauucuAP0X0k85SDN/LPVZyjsGezQ=="
+# scb-check at this commit of `main`; its src/ equals the autoresearch branch's.
+scb_check_commit = "4934434855a9344536940f2f1213de90d4e4b2d8"
+# ast-grep's documentation site (github.com/ast-grep/ast-grep.github.io).
+ast_grep_docs_commit = "ddec5a45e61230025e5aa90d24c6f0361cf3b543"
+
+[sandbox]
+# Sandboxes are named <prefix>-p1, <prefix>-p2, ...
+prefix = "autoresearch"

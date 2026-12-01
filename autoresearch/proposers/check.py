@@ -1,0 +1,300 @@
+"""A scripted check of a real sandbox, without Claude and without a token.
+
+`check_sandbox` creates a throwaway sandbox from the proposer image under
+the network policy, syncs the real visible data into it (through the upload
+guard) and checks:
+
+- `tools`: the commands the brief names, Claude Code at the pinned version,
+  python;
+- `layout`: every path of the brief's list, the training checkpoints and an
+  empty outbox;
+- `held_out_absent`: no file under the working directory or /tmp has the
+  content of a held-out store, and no host path exists;
+- `read_only_restored`: read-only paths are not writable, and a tampered
+  training file and verdict history are restored by the next sync;
+- `ast_grep`: `/usr/bin/sg` is the Linux group utility, `ast-grep` runs,
+  and scb-check's own boundary finds a match through its fallback;
+- `preflight`: a hand-written candidate passes `format` and gets a report
+  without τ;
+- `network`: no program but Claude Code reaches any host (example.com,
+  pypi.org, and api.anthropic.com from python are all blocked);
+- `token_route`: a fake value sent on standard input arrives in the
+  command intact, and appears in no sandbox log.
+
+Claude itself is never started, apart from `claude --version`.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from collections.abc import Sequence
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any
+
+from autoresearch.proposers import layout as sandbox
+from autoresearch.proposers.increment import sync_sandbox
+from autoresearch.proposers.sandbox import OpenShell
+from autoresearch.proposers.settings import ProposerSettings
+from autoresearch.proposers.uploads import ProposerFiles
+from autoresearch.proposers.uploads import Sources
+from autoresearch.proposers.uploads import guard
+from autoresearch.proposers.uploads import stage
+
+FAKE_TOKEN = "fake-oauth-token-for-the-route-check-0123456789"  # noqa: S105 - deliberately fake
+_BRIEF_PATHS = (
+    "train/mvvault/",
+    "clean/nox/",
+    "native_rules/",
+    "docs/ast-grep/",
+    "accepted/",
+    "verdicts.jsonl",
+    "notes.md",
+    "work/",
+)
+_CANDIDATE = r"""set -eu
+mkdir -p outbox/1/positive outbox/1/negative
+cat > outbox/1/rule.yml <<'RULE'
+id: auto-check-print
+language: python
+severity: warning
+message: Printing hides output from callers; return or log the value instead.
+rule:
+  pattern: print($$$ARGS)
+RULE
+printf 'print(1)\n' > outbox/1/positive/a.py
+printf 'def f():\n    print("x")\n' > outbox/1/positive/b.py
+printf 'x = 1\n' > outbox/1/negative/a.py
+printf 'log(1)\n' > outbox/1/negative/b.py
+"""
+_SCB_CHECK_SCAN = """
+import tempfile
+from pathlib import Path
+from scb_check.analysis.astgrep import run_sg
+work = Path(tempfile.mkdtemp())
+(work / "r.yml").write_text(
+    "id: t\\nlanguage: python\\nseverity: warning\\nmessage: m\\n"
+    "rule:\\n  pattern: print($A)\\n"
+)
+(work / "a.py").write_text("print(1)\\nx = 2\\n")
+print("hits", len(run_sg((work / "a.py",), work / "r.yml")))
+"""
+_URLS = (
+    "https://example.com",
+    "https://pypi.org/simple/",
+    "https://api.anthropic.com/v1/models",
+)
+_NETWORK = f"""
+import urllib.error, urllib.request
+for url in {_URLS!r}:
+    try:
+        urllib.request.urlopen(url, timeout=15)
+        print(url, "reached")
+    except urllib.error.HTTPError:
+        print(url, "reached")
+    except Exception as exc:
+        print(url, "blocked", type(exc).__name__)
+"""
+
+
+def check_sandbox(
+    backend: OpenShell,
+    settings: ProposerSettings,
+    sources: Sources,
+    forbidden: frozenset[str],
+    *,
+    keep: bool = False,
+) -> dict[str, Any]:
+    """Create, sync and check a throwaway sandbox; see the module doc."""
+    name = f"{settings.sandbox_prefix}-check"
+    checks: dict[str, dict[str, Any]] = {}
+    backend.create(name)
+    try:
+        with TemporaryDirectory(prefix="autoresearch-check-") as scratch:
+            first = Path(scratch) / "first"
+            staged = stage(first, sources, _no_state())
+            guard([staged], forbidden)
+            sync_sandbox(backend, name, staged)
+            probe = _Probe(backend, name)
+            checks["tools"] = _tools(probe, settings)
+            checks["layout"] = _layout(probe, sources)
+            checks["held_out_absent"] = _held_out(probe, forbidden)
+            checks["read_only_restored"] = _restored(
+                probe, backend, name, sources, forbidden, Path(scratch)
+            )
+            checks["ast_grep"] = _ast_grep(probe)
+            checks["preflight"] = _preflight(probe)
+            checks["network"] = _network(probe)
+            checks["token_route"] = _token_route(probe, backend, name)
+    finally:
+        if not keep:
+            backend.delete(name)
+    return {
+        "ok": all(check["ok"] for check in checks.values()),
+        "sandbox": name,
+        "kept": keep,
+        "checks": checks,
+    }
+
+
+def _no_state() -> ProposerFiles:
+    return ProposerFiles(accepted=None, history=None, notes=None, work=None)
+
+
+class _Probe:
+    """Runs commands in the check sandbox and collects their output."""
+
+    def __init__(self, backend: OpenShell, name: str) -> None:
+        self.backend = backend
+        self.name = name
+
+    def __call__(
+        self, argv: Sequence[str], stdin: bytes = b""
+    ) -> tuple[int, str]:
+        lines: list[str] = []
+        status = self.backend.run(
+            self.name, argv, stdin=stdin, timeout=600, on_line=lines.append
+        )
+        return status, "".join(lines)
+
+    def shell(self, script: str, stdin: bytes = b"") -> tuple[int, str]:
+        return self(("sh", "-c", script), stdin)
+
+
+def _tools(probe: _Probe, settings: ProposerSettings) -> dict[str, Any]:
+    commands = (*sandbox.COMMANDS, "claude", "python3")
+    status, found = probe.shell(
+        "for c in " + " ".join(commands) + "; do command -v $c || exit 1; done"
+    )
+    _, versions = probe.shell("claude --version; ast-grep --version")
+    return {
+        "ok": status == 0 and settings.claude_code_version in versions,
+        "found": found.split(),
+        "versions": versions.strip().splitlines(),
+    }
+
+
+def _layout(probe: _Probe, sources: Sources) -> dict[str, Any]:
+    missing = [
+        path
+        for path in _BRIEF_PATHS
+        if probe.shell(f"test -e '{path}'")[0] != 0
+    ]
+    _, checkpoints = probe.shell(
+        "find train/mvvault -mindepth 2 -maxdepth 2 -type d | sort"
+    )
+    _, outbox = probe.shell("ls -A outbox")
+    found = checkpoints.split()
+    return {
+        "ok": not missing
+        and len(found) == len(sources.train)
+        and outbox.strip() == "",
+        "missing": missing,
+        "checkpoints": found,
+    }
+
+
+def _held_out(probe: _Probe, forbidden: frozenset[str]) -> dict[str, Any]:
+    _, sums = probe.shell(
+        "find /sandbox /tmp -type f -exec sha256sum {} + 2>/dev/null || true"
+    )
+    files = [line.split(maxsplit=1) for line in sums.splitlines() if line]
+    leaks = [path for digest, path in files if digest in forbidden]
+    host_paths, _ = probe.shell(
+        "test ! -e /Users && test ! -e /home/matthiasmatt"
+    )
+    return {
+        "ok": not leaks and host_paths == 0 and bool(files),
+        "files_checked": len(files),
+        "leaks": leaks,
+        "host_paths_absent": host_paths == 0,
+    }
+
+
+def _restored(  # noqa: PLR0913 - the inputs of a second sync
+    probe: _Probe,
+    backend: OpenShell,
+    name: str,
+    sources: Sources,
+    forbidden: frozenset[str],
+    scratch: Path,
+) -> dict[str, Any]:
+    snapshot = sources.train[0]
+    original = next(
+        path for path in sorted(snapshot.source.rglob("*.py")) if path.is_file()
+    )
+    target = (
+        f"{snapshot.target}/{original.relative_to(snapshot.source).as_posix()}"
+    )
+    writable, _ = probe.shell(f"test -w '{target}' || test -w verdicts.jsonl")
+    tampered, _ = probe.shell(
+        f"chmod -R u+w train verdicts.jsonl && echo tampered > '{target}' "
+        "&& echo forged > verdicts.jsonl"
+    )
+    staged = stage(scratch / "second", sources, _no_state())
+    guard([staged], forbidden)
+    sync_sandbox(backend, name, staged)
+    _, digest = probe.shell(f"sha256sum '{target}'")
+    _, verdicts = probe.shell("cat verdicts.jsonl")
+    restored = (
+        digest.split()[0] == hashlib.sha256(original.read_bytes()).hexdigest()
+    )
+    return {
+        "ok": writable != 0 and tampered == 0 and restored and verdicts == "",
+        "read_only_before": writable != 0,
+        "restored": restored,
+        "file": target,
+    }
+
+
+def _ast_grep(probe: _Probe) -> dict[str, Any]:
+    _, sg = probe.shell('readlink -f "$(command -v sg)"')
+    status, scan = probe(
+        ("/opt/scb-check/.venv/bin/python", "-c", _SCB_CHECK_SCAN)
+    )
+    return {
+        "ok": status == 0 and "hits 1" in scan and "ast-grep" not in sg,
+        "sg_on_path": sg.strip(),
+        "scb_check_scan": scan.strip(),
+    }
+
+
+def _preflight(probe: _Probe) -> dict[str, Any]:
+    probe.shell(_CANDIDATE)
+    status, text = probe(("preflight", "outbox/1"))
+    probe.shell("rm -rf outbox/1")
+    return {
+        "ok": status == 0
+        and "format: passes" in text
+        and "Flagged share per checkpoint" in text
+        and "τ" not in text,
+        "report": text.splitlines(),
+    }
+
+
+def _network(probe: _Probe) -> dict[str, Any]:
+    _, text = probe(("python3", "-c", _NETWORK))
+    lines = text.strip().splitlines()
+    return {
+        "ok": len(lines) == len(_URLS)
+        and all(" blocked " in line for line in lines),
+        "results": lines,
+        "note": "the policy allows api.anthropic.com:443 for /usr/local/bin/claude "
+        "only; that Claude reaches it is shown by the live pilot",
+    }
+
+
+def _token_route(
+    probe: _Probe, backend: OpenShell, name: str
+) -> dict[str, Any]:
+    _, received = probe.shell(
+        'IFS= read -r T; printf %s "$T" | sha256sum',
+        stdin=FAKE_TOKEN.encode() + b"\n",
+    )
+    expected = hashlib.sha256(FAKE_TOKEN.encode()).hexdigest()
+    logged = FAKE_TOKEN in backend.logs(name)
+    return {
+        "ok": received.split()[0] == expected and not logged,
+        "arrived_intact": received.split()[0] == expected,
+        "in_sandbox_logs": logged,
+    }
