@@ -251,8 +251,12 @@ class _Steps:
                     "limit; the increment was discarded. Run it again later."
                 )
             self.increment.log(f"increment {self.number}: collecting outboxes")
+            # A proposer whose processes could not be stopped lost its
+            # sandbox: nothing of its run is taken, its saved notes stay.
             downloads = {
-                p: self.download(p, root / "downloads" / p) for p in names
+                p: self.download(p, root / "downloads" / p)
+                for p in names
+                if runs[p].stopped
             }
             candidates = root / "candidates"
             taken = self.collect(downloads, candidates)
@@ -345,7 +349,33 @@ class _Steps:
                 on_line=on_line,
             )
         leaked = leaked or guard.found(path.read_bytes())
-        return _Run(status=status, limited=limited, leaked=leaked, web=web)
+        stopped = self.stop(proposer)
+        return _Run(
+            status=status,
+            limited=limited,
+            leaked=leaked,
+            web=web,
+            stopped=stopped,
+        )
+
+    def stop(self, proposer: str) -> bool:
+        """End every process of the run; delete the sandbox if that fails.
+
+        A run counts as finished only when nothing it started is alive: a
+        leftover process could keep using the subscription or rewrite the
+        outbox during the download. Returns whether the sandbox survives.
+        """
+        name = self.settings.sandbox(proposer)
+        try:
+            _run_program(self.backend, name, program("stop"))
+        except SandboxError as exc:
+            self.increment.log(
+                f"processes of {name} could not be stopped ({exc}); deleting "
+                f"it, so proposer {proposer} contributes nothing this time"
+            )
+            self.backend.delete(name)
+            return False
+        return True
 
     # -- collect ------------------------------------------------------------
 
@@ -479,6 +509,7 @@ class _Run:
     limited: bool
     leaked: bool
     web: bool
+    stopped: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -492,11 +523,13 @@ class _Taken:
 def sync_sandbox(backend: Backend, name: str, staged: Path) -> None:
     """Replace the sandbox's working directory and /tmp with a staged upload.
 
-    Wipes both, uploads, places the upload, and checks that both hold
+    Stops every process a proposer left, wipes both, uploads, places the
+    upload, and checks that both hold
     exactly what was uploaded (plus the empty outbox) before preflight
     builds its stores. Every step runs isolated programs from the host
     (`remote.py`); raises `SandboxError` when any step fails.
     """
+    _run_program(backend, name, program("stop"))
     _run_program(backend, name, program("wipe", sandbox.WORKDIR, TMP))
     backend.upload(name, staged)
     _run_program(

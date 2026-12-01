@@ -25,7 +25,11 @@ guard) and checks:
 - `network`: no program but Claude Code reaches any host (example.com,
   pypi.org, and api.anthropic.com from python are all blocked);
 - `token_route`: a fake value sent on standard input arrives in the
-  command intact, and appears in no sandbox log.
+  command intact, and appears in no sandbox log;
+- `processes_stopped`: a command that times out, and processes it detached
+  with `setsid` and a double fork, are still alive after `exec --timeout`
+  returns (recorded), and `stop` ends all of them while the sandbox stays
+  ready; the program refuses to run outside a sandbox.
 
 Claude itself is never started, apart from `claude --version`.
 """
@@ -41,6 +45,8 @@ from typing import Any
 
 from autoresearch.proposers import layout as sandbox
 from autoresearch.proposers.increment import sync_sandbox
+from autoresearch.proposers.remote import STOP
+from autoresearch.proposers.remote import program
 from autoresearch.proposers.sandbox import OpenShell
 from autoresearch.proposers.sandbox import host_environment
 from autoresearch.proposers.settings import ProposerSettings
@@ -206,6 +212,7 @@ def check_sandbox(
             checks["preflight"] = _preflight(probe)
             checks["network"] = _network(probe)
             checks["token_route"] = _token_route(probe, backend, name)
+            checks["processes_stopped"] = _processes(probe, backend, name)
     finally:
         if not keep:
             backend.delete(name)
@@ -421,4 +428,46 @@ def _token_route(
         "ok": received.split()[0] == expected and not logged,
         "arrived_intact": received.split()[0] == expected,
         "in_sandbox_logs": logged,
+    }
+
+
+def _processes(probe: _Probe, backend: OpenShell, name: str) -> dict[str, Any]:
+    status = backend.run(
+        name,
+        (
+            "sh",
+            "-c",
+            "setsid sh -c 'while true; do date > /tmp/alive; sleep 1; done' "
+            ">/dev/null 2>&1 </dev/null & "
+            "(sleep 9999 >/dev/null 2>&1 </dev/null &); sleep 60",
+        ),
+        timeout=5,
+    )
+    _, before = probe.shell(
+        "ps -eo pid=,args= | grep -c -e 'sleep' -e 'while true' || true"
+    )
+    stopped, report = probe(program("stop"))
+    _, after = probe.shell(
+        "ps -eo pid=,args= | grep -v -e 'ps -eo' -e 'grep' | grep -c -e 'sleep' -e 'while true' || true"
+    )
+    _, first = probe.shell("cat /tmp/alive")
+    _, later = probe.shell("sleep 3; cat /tmp/alive")
+    outside = subprocess.run(  # noqa: S603 - the host's own program text
+        ["python3", "-I", "-c", STOP],  # noqa: S607 - any python3 on the host
+        capture_output=True,
+        text=True,
+        check=False,
+        env=host_environment(),
+    )
+    return {
+        "ok": stopped == 0
+        and int(after.strip() or 0) == 0
+        and first == later
+        and backend.exists(name)
+        and outside.returncode != 0,
+        "timed_out_status": status,
+        "alive_after_timeout": int(before.strip() or 0),
+        "alive_after_stop": int(after.strip() or 0),
+        "stop_report": report.strip(),
+        "refused_on_host": outside.returncode != 0,
     }

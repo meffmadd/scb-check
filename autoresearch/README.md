@@ -561,6 +561,15 @@ server. A transcript that nevertheless shows a web search or fetch block or
 an MCP tool fails the increment (exit 2, saved state unchanged). A run that
 fails or times out still contributes its outbox.
 
+A run counts as finished only when nothing it started is alive. OpenShell's
+`exec --timeout` returns at the limit but kills nothing: the command and
+anything it detached keep running (seen in a real sandbox). So after every
+run, and again before every sync, the host kills every process in the
+sandbox except its supervisor and main shell, and checks that none is left.
+Only then is the outbox downloaded. If processes survive, the sandbox is
+deleted: that proposer contributes nothing to the increment, keeps its saved
+notes, and gets a new sandbox at the next sync.
+
 ### Preflight
 
 `preflight outbox/<n>` (inside the sandbox) runs #40's `format` check, with

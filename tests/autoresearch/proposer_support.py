@@ -95,6 +95,11 @@ class FakeSandboxes:
     uploaded: list[Path] = field(default_factory=list)
     failures: dict[str, Exception] = field(default_factory=dict)
     fail_once: dict[str, Exception] = field(default_factory=dict)
+    # Processes a proposer left running, by sandbox: each acts whenever the
+    # host touches the sandbox, until a stop ends it.
+    background: dict[str, Callable[[Path], None]] = field(default_factory=dict)
+    unstoppable: set[str] = field(default_factory=set)
+    stops: list[str] = field(default_factory=list)
 
     def _fail(self, step: str) -> None:
         if step in self.failures:
@@ -162,6 +167,17 @@ class FakeSandboxes:
                 f"the fake runs no unknown command: {argv[:3]}"
             )
         self._fail(which)
+        if which == "stop":
+            # Never run on the host. Processes are modelled: a stop ends
+            # them, unless the sandbox is set to keep some alive.
+            self.stops.append(name)
+            if name in self.unstoppable:
+                sink("left 1\n")
+                return 1
+            self.background.pop(name, None)
+            sink("left 0\n")
+            return 0
+        self._tick(name)
         result = subprocess.run(  # noqa: S603 - the host's own program text
             [
                 sys.executable,
@@ -178,8 +194,14 @@ class FakeSandboxes:
             sink(line + "\n")
         return result.returncode
 
+    def _tick(self, name: str) -> None:
+        """Let a process the proposer left behind act, if it is still alive."""
+        if job := self.background.get(name):
+            job(self.workdir(name))
+
     def download(self, name: str, path: str, local: Path) -> bool:  # noqa: D102 - see Backend
         self._fail("download")
+        self._tick(name)
         source = self.workdir(name) / path
         if not source.exists():
             return False
@@ -191,6 +213,8 @@ class FakeSandboxes:
         return True
 
     def delete(self, name: str) -> None:  # noqa: D102 - see Backend
+        self.background.pop(name, None)
+        self.unstoppable.discard(name)
         workdir = self.sandboxes.pop(name, None)
         if workdir is not None:
             subprocess.run(["chmod", "-R", "u+w", str(workdir)], check=False)  # noqa: S603, S607 - test cleanup

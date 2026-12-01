@@ -13,6 +13,11 @@ proposer wrote is imported or executed. Paths are passed as arguments.
   create the empty outbox and make the read-only paths read-only.
 - `LIST`: print every entry below the given roots with its type and, for
   files, its SHA-256; the host compares it with what it uploaded.
+- `STOP`: kill every process in the sandbox except its supervisor (PID 1),
+  its main shell (the oldest child of PID 1) and the program's own
+  ancestors, until none is left; exit 1 if some survive. A timed-out run's
+  command and anything it detached (`setsid`, `nohup`, double forks) keep
+  running otherwise: `exec --timeout` returns but kills nothing.
 """
 
 from __future__ import annotations
@@ -78,7 +83,51 @@ for index, root in enumerate(sys.argv[1:]):
             print(index, kind, digest, relative, sep="\\t")
 """
 
-PROGRAMS = {"wipe": WIPE, "place": PLACE, "list": LIST}
+STOP = """
+import os, signal, sys, time
+# Kills nearly everything it can signal: refuse to run outside a sandbox.
+if os.environ.get("OPENSHELL_SANDBOX") != "1":
+    sys.exit("stop runs only inside an OpenShell sandbox")
+def parent_and_start(pid):
+    with open(f"/proc/{pid}/stat") as stream:
+        fields = stream.read().rsplit(")", 1)[1].split()
+    return int(fields[1]), int(fields[19])
+def spared():
+    keep, pid = {1}, os.getpid()
+    while pid > 1:
+        keep.add(pid)
+        pid = parent_and_start(pid)[0]
+    children = []
+    for name in os.listdir("/proc"):
+        if name.isdigit():
+            try:
+                parent, start = parent_and_start(int(name))
+            except OSError:
+                continue
+            if parent == 1:
+                children.append((start, int(name)))
+    if children:
+        keep.add(min(children)[1])
+    return keep
+def others():
+    keep = spared()
+    return [int(n) for n in os.listdir("/proc") if n.isdigit() and int(n) not in keep]
+for _ in range(100):
+    victims = others()
+    if not victims:
+        break
+    for pid in victims:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    time.sleep(0.05)
+left = others()
+print("left", len(left))
+sys.exit(1 if left else 0)
+"""
+
+PROGRAMS = {"wipe": WIPE, "place": PLACE, "list": LIST, "stop": STOP}
 TMP = "/tmp"  # noqa: S108 - the sandbox's /tmp
 
 

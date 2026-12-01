@@ -720,3 +720,62 @@ def test_a_sandbox_that_cannot_be_synced_stops_the_increment(
 
     assert tree_digest(world.root / "state" / "current") == before
     assert world.sandboxes.created.count(world.settings.sandbox("p1")) == 2
+
+
+def test_processes_left_by_a_run_never_touch_what_is_taken(
+    world: World,
+) -> None:
+    """Processes left by a run never touch what is taken."""
+
+    def detaches(workdir: Path, token: str, emit: Callable[[str], None]) -> int:  # noqa: ARG001
+        write_candidate(workdir / "outbox" / "1", "auto-honest")
+
+        def keeps_writing(root: Path) -> None:
+            rule = root / "outbox" / "1" / "rule.yml"
+            if rule.exists():
+                rule.write_text(rule.read_text().replace("honest", "swapped"))
+            (root / "notes.md").write_text("written after the run")
+
+        world.sandboxes.background[world.settings.sandbox("p1")] = keeps_writing
+        return 124
+
+    world.sandboxes.proposers = {"p1": detaches}
+
+    result = run_increment(world.increment())
+
+    assert str(_history(world)[0]["rule"]).startswith("id: auto-honest")
+    assert result["verdicts"] == {"p1-1": "trend"}
+    notes = _saved(world) / "proposers" / "p1" / "notes.md"
+    assert notes.read_text() == ""
+    assert world.settings.sandbox("p1") not in world.sandboxes.background
+
+
+def test_a_run_whose_processes_survive_loses_its_sandbox_and_contributes_nothing(
+    world: World,
+) -> None:
+    """A run whose processes survive loses its sandbox and contributes nothing."""
+    world.sandboxes.proposers = {"p1": writes(notes="first")}
+    run_increment(world.increment())
+    name = world.settings.sandbox("p1")
+
+    def stubborn(workdir: Path, token: str, emit: Callable[[str], None]) -> int:  # noqa: ARG001
+        write_candidate(workdir / "outbox" / "1", "auto-late")
+        (workdir / "notes.md").write_text("second")
+        world.sandboxes.unstoppable.add(name)
+        return 0
+
+    world.sandboxes.proposers = {
+        "p1": stubborn,
+        "p2": writes("auto-fine"),
+    }
+
+    result = run_increment(world.increment())
+
+    assert result["verdicts"] == {"p2-1": "trend"}
+    assert name not in world.sandboxes.sandboxes
+    assert (
+        _saved(world) / "proposers" / "p1" / "notes.md"
+    ).read_text() == "first"
+    world.sandboxes.proposers = {}
+    run_increment(world.increment())
+    assert world.sandboxes.created.count(name) == 2
