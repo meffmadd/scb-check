@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Callable
 from pathlib import Path
@@ -15,9 +16,11 @@ from scorer_support import Fakes
 
 from autoresearch.proposers import layout as sandbox
 from autoresearch.proposers.increment import BRIEF
+from autoresearch.proposers.increment import BRIEFS
 from autoresearch.proposers.increment import run_increment
 from autoresearch.proposers.preflight import main
 from autoresearch.proposers.preflight import report
+from autoresearch.scorer.settings import PRESETS
 
 
 def _source(*hits: tuple[str, ...]) -> str:
@@ -136,9 +139,99 @@ def test_preflight_runs_from_the_command_line(
     assert "format: passes" in capsys.readouterr().out
 
 
-def _brief_paths() -> list[str]:
+@pytest.mark.parametrize("level", ["function", "line"])
+def test_preflight_shows_locality_at_the_level_it_was_prepared_with(
+    sandbox_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    level: str,
+) -> None:
+    """Prepared with a preset's settings, the report shows that level's counts."""
+    config = tmp_path / "scb-check.toml"
+    config.write_text("exclude = []\n", encoding="utf-8")
+    monkeypatch.setattr(
+        "autoresearch.proposers.preflight.configure_logging", lambda _: None
+    )
+    monkeypatch.setenv("PREFLIGHT_ROOT", str(sandbox_root))
+    monkeypatch.setenv("PREFLIGHT_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setenv("PREFLIGHT_CONFIG", str(config))
+    monkeypatch.chdir(sandbox_root)
+    candidate(sandbox_root / "outbox", "1", "auto-cand")
+    text = PRESETS[level].read_text("utf-8")
+
+    assert main(["--prepare", "--settings-text", text]) == 0
+    assert main(["outbox/1"]) == 0
+    restricted = capsys.readouterr().out
+    assert main(["--prepare"]) == 0
+    assert main(["outbox/1"]) == 0
+    plain = capsys.readouterr().out
+
+    assert f"locality (level {level}): it needs at least 95%" in restricted
+    # Every glm checkpoint flags 1, 2 or 3 one-line statements; nox one.
+    assert "train/mvvault/: 6 of 6 matches survive (100.00%), 0 extra" in (
+        restricted
+    )
+    assert "clean/nox/: 1 of 1 matches survive" in restricted
+    assert "locality (level" not in plain
+    assert "τ" not in restricted
+
+
+def test_preflight_refuses_settings_that_do_not_load(
+    sandbox_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Broken settings stop the preparation; settings without it are refused."""
+    monkeypatch.setattr(
+        "autoresearch.proposers.preflight.configure_logging", lambda _: None
+    )
+    monkeypatch.setenv("PREFLIGHT_ROOT", str(sandbox_root))
+    monkeypatch.setenv("PREFLIGHT_CACHE", str(tmp_path / "cache"))
+    broken = PRESETS["line"].read_text("utf-8").replace('"line"', '"lines"')
+
+    with pytest.raises(ValueError, match="level must be one of"):
+        main(["--prepare", "--settings-text", broken])
+    with pytest.raises(SystemExit):
+        main(["--settings-text", broken, "outbox/1"])
+    assert not (tmp_path / "cache" / "settings.toml").exists()
+
+
+@pytest.mark.parametrize("level", ["function", "line"])
+def test_a_level_brief_is_the_brief_plus_its_three_passages(level: str) -> None:
+    """Outside its three passages a level's brief is `brief.md` word for word.
+
+    One sentence is added to "What we are looking for" and one to
+    "Consequences worth thinking about"; `locality` becomes gate 2 and the
+    later gates move down by one.
+    """
+    base = BRIEF.read_text("utf-8").splitlines()
+    brief = BRIEFS[level].read_text("utf-8").splitlines()
+    gate = next(
+        i for i, line in enumerate(brief) if line.startswith("2. `locality`:")
+    )
+    rest = brief[:gate] + brief[gate + 1 :]
+
+    assert len(rest) == len(base)
+    grown = []
+    for old, new in zip(base, rest, strict=True):
+        renumbered = re.sub(r"^([3-6])\. ", lambda m: f"{int(m[1]) - 1}. ", new)
+        if renumbered == old:
+            continue
+        prefix = len(os.path.commonprefix([old, new]))
+        suffix = len(os.path.commonprefix([old[::-1], new[::-1]]))
+        assert prefix + suffix >= len(old), old
+        grown.append(old.split(".", 1)[0])
+    assert grown == [
+        "**What we are looking for",
+        "Consequences worth thinking about: a rule tied to this one problem's domain will fail `support`",
+    ]
+    assert "`locality`" in brief[gate]
+
+
+def _brief_paths(brief: Path = BRIEF) -> list[str]:
     """Paths the brief lists under "What you can see"."""
-    text = BRIEF.read_text("utf-8")
+    text = brief.read_text("utf-8")
     section = text.split("**What you can see.**")[1].split("**How rules")[0]
     return re.findall(r"^- `([^`]+)`:", section, flags=re.MULTILINE)
 
@@ -160,13 +253,17 @@ def test_every_path_the_brief_names_exists_in_a_freshly_synced_sandbox(
         world.sandboxes.delete(name)
 
 
-def test_the_commands_the_brief_names_are_the_layouts_commands() -> None:
-    """The commands the brief names are the layout's commands.
+@pytest.mark.parametrize("level", sorted(BRIEFS))
+def test_the_commands_the_brief_names_are_the_layouts_commands(
+    level: str,
+) -> None:
+    """The commands every level's brief names are the layout's commands.
 
     That the image provides them is tested on the built image
     (`test_proposers_image.py`) and in a real sandbox (`check`).
     """
-    brief = BRIEF.read_text("utf-8")
+    brief = BRIEFS[level].read_text("utf-8")
     named = set(re.findall(r"`(ast-grep|preflight)[ `]", brief))
 
     assert named == set(sandbox.COMMANDS)
+    assert _brief_paths(BRIEFS[level]) == _brief_paths()

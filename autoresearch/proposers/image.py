@@ -51,6 +51,7 @@ IMAGE_MODULES = (
     "scorer/__init__.py",
     "scorer/astgrep.py",
     "scorer/candidates.py",
+    "scorer/locality.py",
     "scorer/manifests.py",
     "scorer/rates.py",
     "scorer/scoring.py",

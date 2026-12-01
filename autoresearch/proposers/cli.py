@@ -70,6 +70,7 @@ from autoresearch.scorer.roles import DEFAULT_DATA
 from autoresearch.scorer.roles import DataLayout
 from autoresearch.scorer.rounds import run_round
 from autoresearch.scorer.settings import DEFAULT_CONFIG
+from autoresearch.scorer.settings import PRESETS
 from autoresearch.scorer.settings import Settings
 from autoresearch.scorer.settings import load_settings
 from autoresearch.scorer.splits import DEFAULT_SPLIT_FILE
@@ -370,6 +371,9 @@ def check(
         settings,
         visible_sources(layout, docs_dir(DEFAULT_DOCS, settings)),
         held_out_digests(layout),
+        presets={
+            level: path.read_text("utf-8") for level, path in PRESETS.items()
+        },
         keep=keep,
     )
     _emit(result)
