@@ -32,11 +32,11 @@ unit (a class with methods, a block of definitions, the whole module) has
 no unit. A match on a class header never sees the class body. Every unit of
 every file is scanned for the extra share.
 
-A content whose syntax tree has an error has no units: none of its matches
-survives and it adds no fragment, so a rule cannot pass by matching mostly
-in files that do not parse. The tree is tree-sitter-python's, parsed as
-scb-check parses a file; scb-check leaves files with an error out of its
-analysis, so stores built by `build` hold no such content.
+A content that is not valid UTF-8 (ast-grep skips it; scb-check keeps it,
+read with replacement characters) has no units at either level, and at
+level `function` neither has one whose tree-sitter-python tree has an
+error: none of its matches survives and it adds no fragment, so a rule
+cannot pass by matching mostly in such files.
 
 **Level `line`.** A fragment is a window of the file's lines (at most
 `max_match_lines`, starting and ending on a non-blank line) with their
@@ -81,7 +81,7 @@ from autoresearch.scorer.store import write_json
 FUNCTION = "function"
 LINE = "line"
 # Bump when the fragments of a level change, so cached ones are not reused.
-FRAGMENT_FORMAT = 4
+FRAGMENT_FORMAT = 5
 _PARSER = Parser(Language(tree_sitter_python.language()))
 _FUNCTION = "function_definition"
 _CLASS = "class_definition"
@@ -157,12 +157,10 @@ def measure_locality(
         for cid in ids
     )
     values = _values(locality, total=total, survived=survived, extra=extra)
-    unparsed = sum(1 for cid in ids if not units[cid].parsed)
-    if locality.level == FUNCTION:
-        values["unparsed_contents"] = unparsed
-        values["unparsed_matches"] = sum(
-            len(whole.get(cid, ())) for cid in ids if not units[cid].parsed
-        )
+    values["unusable_contents"] = sum(1 for cid in ids if not units[cid].parsed)
+    values["unusable_matches"] = sum(
+        len(whole.get(cid, ())) for cid in ids if not units[cid].parsed
+    )
     values["pass"] = total == 0 or (
         survived >= locality.min_survival * total
         and extra <= locality.max_extra * total
@@ -218,12 +216,23 @@ def locate(units: FileUnits, match: Match, locality: Locality) -> int | None:
     )[0]
 
 
+def usable(data: bytes) -> bool:
+    """Whether ast-grep reads the content whole, as scb-check does.
+
+    ast-grep skips a file that is not valid UTF-8 (scb-check reads it with
+    replacement characters and keeps it), so the whole-file scan has no
+    match there while fragments avoiding the bad bytes would.
+    """
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
 def function_units(data: bytes) -> tuple[FileUnits, dict[str, bytes]]:
     """The units of one content at level `function`, and their fragments."""
-    # Parsed as scb-check parses it (UTF-8, invalid bytes replaced), so a
-    # stored content always parses; line breaks are never replaced.
-    text = data.decode("utf-8", "replace").encode("utf-8")
-    root = _PARSER.parse(text).root_node
+    root = _PARSER.parse(data).root_node
     if root.has_error:
         return FileUnits(parsed=False, units=()), {}
     builder = _Units(data.split(b"\n"))
@@ -366,7 +375,9 @@ def content_units(corpus: Corpus, cid: str, locality: Locality) -> FileUnits:
         ):
             return cached
     source = corpus.store.content_path(cid).read_bytes()
-    if locality.level == LINE:
+    if not usable(source):
+        units, fragments = FileUnits(parsed=False, units=()), {}
+    elif locality.level == LINE:
         units, fragments = line_units(source, locality.max_match_lines)
     else:
         units, fragments = function_units(source)

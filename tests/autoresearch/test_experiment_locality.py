@@ -227,10 +227,14 @@ def store_of(
     monkeypatch.delenv("SCB_CHECK_EXTRA_SLOP_RULES", raising=False)
     monkeypatch.setattr("scb_check.pipeline.run_sg", FakeSg())
 
-    def make(**files: str) -> Corpus:
-        snapshot = bench.snapshot(
-            "s1", {f"{k}.py": v for k, v in files.items()}
-        )
+    def make(**files: str | bytes) -> Corpus:
+        snapshot = bench.snapshot("s1", {f"{k}.py": "" for k in files})
+        for name, data in files.items():
+            path = bench.root / snapshot / f"{name}.py"
+            if isinstance(data, bytes):
+                path.write_bytes(data)
+            else:
+                path.write_text(data, encoding="utf-8")
         manifest = bench.manifest("m", ["1"], {"p": {"1": snapshot}})
         build(bench.store, (manifest,), bench.config, jobs=1, role="validation")
         return load_corpus(bench.store)
@@ -399,7 +403,7 @@ def test_matches_in_a_file_that_does_not_parse_never_survive(
 
     assert result["matches"] == 3
     assert result["survived"] == 1
-    assert (result["unparsed_contents"], result["unparsed_matches"]) == (1, 2)
+    assert (result["unusable_contents"], result["unusable_matches"]) == (1, 2)
     assert result["pass"] is False
 
 
@@ -549,7 +553,7 @@ def _measure(
     tmp_path: Path,
     rule: str,
     locality: Locality,
-    **files: str,
+    **files: str | bytes,
 ) -> dict[str, Any]:
     corpus = store_of(**files)
     path = tmp_path / "rule.yml"
@@ -859,3 +863,33 @@ def test_a_negation_on_the_class_body_from_its_header_still_fails(
     assert result["matches"] == 3
     assert result["extra"] == 2
     assert result["pass"] is False
+
+
+LATIN_1 = (
+    "# -*- coding: latin-1 -*-\n"
+    "def f(x):\n"
+    "    s = 'caf\xe9'\n"
+    "    return x == None\n"
+    "\n"
+    "\n"
+    "def g(y):\n"
+    "    return y == None\n"
+).encode("latin-1")
+
+
+@pytest.mark.parametrize("locality", [FUNCTION, LINE])
+def test_a_content_ast_grep_cannot_read_whole_adds_no_fragment(
+    store_of: Callable[..., Corpus], tmp_path: Path, locality: Locality
+) -> None:
+    """ast-grep skips a file that is not UTF-8; its fragments must not count."""
+    result = _measure(
+        store_of,
+        tmp_path,
+        PLAIN,
+        locality,
+        ok="def h(z):\n    return z == None\n",
+        latin=LATIN_1,
+    )
+
+    assert (result["matches"], result["survived"], result["extra"]) == (1, 1, 0)
+    assert result["unusable_contents"] == 1

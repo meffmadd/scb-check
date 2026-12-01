@@ -50,7 +50,7 @@ class FakeSg:
             return ()
         hits = []
         for file in files:
-            text = file.read_text("utf-8")
+            text = file.read_text("utf-8", errors="replace")
             self.scanned.append(text)
             for number, line in enumerate(text.splitlines(), start=1):
                 hits.extend(
