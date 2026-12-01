@@ -200,7 +200,7 @@ def check_sandbox(
     keep: bool = False,
 ) -> dict[str, Any]:
     """Create, sync and check a throwaway sandbox; see the module doc."""
-    name = f"{settings.sandbox_prefix}-check"
+    name = settings.check_sandbox
     checks: dict[str, dict[str, Any]] = {}
     backend.create(name)
     try:

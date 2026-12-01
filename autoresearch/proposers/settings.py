@@ -14,6 +14,9 @@ from typing import Any
 DEFAULT_PROPOSERS_CONFIG = (
     Path(__file__).resolve().parent.parent / "proposers.toml"
 )
+# The longest sandbox name the OpenShell gateway accepts (0.1.7, Docker
+# driver: "name exceeds maximum length (24 > 19)").
+MAX_SANDBOX_NAME = 19
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,6 +50,11 @@ class ProposerSettings:
         """
         digest = hashlib.sha256(str(state.absolute()).encode()).hexdigest()
         return f"{self.sandbox_prefix}-{digest[:8]}-{proposer}"
+
+    @property
+    def check_sandbox(self) -> str:
+        """Name of the throwaway sandbox of `check`."""
+        return f"{self.sandbox_prefix}-check"
 
 
 _KEYS: dict[str, dict[str, tuple[str, type]]] = {
@@ -105,4 +113,20 @@ def load_proposer_settings(
         raise ValueError(f"{path}: proposers and candidates must be at least 1")
     if settings.run_minutes <= 0:
         raise ValueError(f"{path}: run_minutes must be positive")
+    _require_short_names(path, settings)
     return settings
+
+
+def _require_short_names(path: Path, settings: ProposerSettings) -> None:
+    """Refuse a prefix whose sandbox names the gateway would reject."""
+    longest = max(
+        settings.sandbox(path, settings.names[-1]),
+        settings.check_sandbox,
+        key=len,
+    )
+    if len(longest) > MAX_SANDBOX_NAME:
+        raise ValueError(
+            f"{path}: [sandbox] prefix is too long: the sandbox name "
+            f"{longest!r} has {len(longest)} characters and OpenShell "
+            f"accepts at most {MAX_SANDBOX_NAME}"
+        )

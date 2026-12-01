@@ -459,7 +459,7 @@ also holds no scb-check sources, README or docs (the package metadata keeps
 its headers only), no corpus, split or role code, and of the stores'
 scb-check configuration only its excludes.
 
-`check` creates `autoresearch-check` under the network policy
+`check` creates `ar-check` under the network policy
 ([`proposers/policy.yaml`](proposers/policy.yaml): the default filesystem
 layout plus `/opt`, and `api.anthropic.com:443` for `/usr/local/bin/claude`
 only), syncs the real visible data into it the way an increment does, and

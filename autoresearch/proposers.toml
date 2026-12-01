@@ -25,5 +25,6 @@ scb_check_commit = "4934434855a9344536940f2f1213de90d4e4b2d8"
 ast_grep_docs_commit = "ddec5a45e61230025e5aa90d24c6f0361cf3b543"
 
 [sandbox]
-# Sandboxes are named <prefix>-p1, <prefix>-p2, ...
-prefix = "autoresearch"
+# Sandboxes are named <prefix>-<state digest>-p1, ... and <prefix>-check.
+# OpenShell accepts names of at most 19 characters, so keep this short.
+prefix = "ar"
