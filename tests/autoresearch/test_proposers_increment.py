@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import json
 import os
@@ -27,10 +28,13 @@ from typer.testing import Result
 from autoresearch.proposers.cli import app
 from autoresearch.proposers.cli import delete_sandboxes
 from autoresearch.proposers.cli import run_increments
+from autoresearch.proposers.cli import run_record
 from autoresearch.proposers.increment import BRIEF_CHANGES
+from autoresearch.proposers.increment import BRIEFS
 from autoresearch.proposers.increment import EXIT_CAP
 from autoresearch.proposers.increment import EXIT_LIMIT
 from autoresearch.proposers.increment import EXIT_RUNS_FAILED
+from autoresearch.proposers.increment import LEVEL_KEY
 from autoresearch.proposers.increment import CapReachedError
 from autoresearch.proposers.increment import CorruptStateError
 from autoresearch.proposers.increment import Increment
@@ -38,6 +42,7 @@ from autoresearch.proposers.increment import LimitReachedError
 from autoresearch.proposers.increment import RunRecordError
 from autoresearch.proposers.increment import SavedState
 from autoresearch.proposers.increment import WebAccessError
+from autoresearch.proposers.increment import prepare_command
 from autoresearch.proposers.increment import proposer_argv
 from autoresearch.proposers.increment import run_increment
 from autoresearch.proposers.increment import uses_web
@@ -50,11 +55,16 @@ from autoresearch.proposers.remote import extract
 from autoresearch.proposers.sandbox import OpenShell
 from autoresearch.proposers.sandbox import SandboxError
 from autoresearch.proposers.sandbox import host_environment
+from autoresearch.proposers.settings import load_proposer_settings
 from autoresearch.proposers.tokenguard import TokenGuard
 from autoresearch.proposers.tokenguard import TokenLeakError
 from autoresearch.proposers.uploads import UploadRefusedError
 from autoresearch.scorer.ledger import FinalLockError
 from autoresearch.scorer.ledger import Ledger
+from autoresearch.scorer.settings import DEFAULT_CONFIG
+from autoresearch.scorer.settings import PRESETS
+from autoresearch.scorer.settings import load_settings
+from autoresearch.scorer.splits import DEFAULT_SPLIT_FILE
 from autoresearch.scorer.state import ExperimentState
 from autoresearch.scorer.state import StateBusyError
 
@@ -731,6 +741,83 @@ def test_the_command_accepts_a_new_brief_for_the_first_of_count_increments(
     assert [summary["increment"] for summary in summaries] == [2, 3, 4]
     assert _recorded_brief(world) == "new"
     assert [c["increment"] for c in _brief_changes(world)] == [2]
+
+
+def _record(settings: Path) -> dict[str, str]:
+    """The run record of an increment with these scorer settings."""
+    return run_record(
+        load_proposer_settings(),
+        load_settings(settings),
+        DEFAULT_SPLIT_FILE,
+        "sha256:fake",
+    )
+
+
+def test_the_run_record_holds_the_level_and_its_brief() -> None:
+    """Each preset records its level and the digest of its own brief."""
+    for level, settings in {"file": DEFAULT_CONFIG, **PRESETS}.items():
+        record = _record(settings)
+
+        assert record[LEVEL_KEY] == level
+        assert (
+            record["brief_sha256"]
+            == hashlib.sha256(BRIEFS[level].read_bytes()).hexdigest()
+        )
+
+
+@pytest.mark.parametrize(
+    ("started", "given"),
+    [("file", "function"), ("function", "line"), ("line", "file")],
+)
+def test_an_increment_with_another_levels_settings_is_refused(
+    world: World, started: str, given: str
+) -> None:
+    """A state started at one level refuses the settings of another, by name."""
+    presets = {"file": DEFAULT_CONFIG, **PRESETS}
+    run_increment(world.increment(run_record=_record(presets[started])))
+
+    with pytest.raises(RunRecordError) as refused:
+        run_increment(world.increment(run_record=_record(presets[given])))
+
+    assert f"level {started!r}" in str(refused.value)
+    assert f"level {given!r}" in str(refused.value)
+    assert world.evaluator.calls == 1
+
+
+def test_a_state_recorded_without_a_level_continues_with_config_toml(
+    world: World,
+) -> None:
+    """A run record written before the locality gate is a level-file record."""
+    record = _record(DEFAULT_CONFIG)
+    old = {key: value for key, value in record.items() if key != LEVEL_KEY}
+    run_increment(world.increment(run_record=old))
+
+    run_increment(world.increment(run_record=record))
+
+    assert world.evaluator.calls == 2
+    with pytest.raises(RunRecordError, match="'function'"):
+        run_increment(world.increment(run_record=_record(PRESETS["function"])))
+
+
+def test_every_sync_prepares_preflight_with_the_experiments_settings(
+    world: World,
+) -> None:
+    """At a restricted level the settings reach preflight; at file nothing changes."""
+    text = PRESETS["function"].read_text("utf-8")
+    run_increment(world.increment(prepare=prepare_command("function", text)))
+    run_increment(
+        world.increment(
+            state=world.root / "plain",
+            prepare=prepare_command("file", DEFAULT_CONFIG.read_text("utf-8")),
+        )
+    )
+
+    function, plain = (
+        set(world.sandboxes.prepared[:3]),
+        set(world.sandboxes.prepared[3:]),
+    )
+    assert function == {("preflight", "--prepare", "--settings-text", text)}
+    assert plain == {("preflight", "--prepare")}
 
 
 def _irregular(kind: str, folder: Path, outside: Path) -> None:
