@@ -34,6 +34,7 @@ from autoresearch.scorer.gates import measure
 from autoresearch.scorer.gates import own_trend
 from autoresearch.scorer.gates import verdict
 from autoresearch.scorer.ledger import ACCEPTED
+from autoresearch.scorer.ledger import FinalLockError
 from autoresearch.scorer.rates import native_lines
 from autoresearch.scorer.rates import rule_lines
 from autoresearch.scorer.rates import union_lines
@@ -43,6 +44,7 @@ from autoresearch.scorer.settings import Settings
 from autoresearch.scorer.state import AcceptedRule
 from autoresearch.scorer.state import ExperimentState
 from autoresearch.scorer.store import Corpus
+from autoresearch.scorer.store import store_spent
 from autoresearch.scorer.store import write_json
 from autoresearch.scorer.submissions import Submission
 from autoresearch.scorer.submissions import format_problems
@@ -80,6 +82,11 @@ def run_round(
 ) -> dict[str, Any]:
     """Evaluate every candidate folder in `candidates_dir`; see the module doc."""
     state.ledger.refuse_after_final("round")
+    if store_spent(layout.store("test")):
+        raise FinalLockError(
+            f"the test store at {layout.store('test')} was scored by a final "
+            "evaluation; no round may run after it"
+        )
     validation = open_role(layout, "validation")
     gate = open_role(layout, "gate")
     require_ast_grep(validation.store.canary_dir)

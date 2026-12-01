@@ -3,9 +3,11 @@
 This is the only code that opens the locked `test` and `final` stores. It
 refuses to run when the ledger already holds a final record, checks every
 precondition (stores fresh, ast-grep working, accepted rules matching the
-ledger, a non-empty set), then appends a `final-start` record before scoring
-anything, so that even an interrupted run spends the test block. It ends
-with a `final` record holding every number below.
+ledger, a non-empty set), then marks the `test` and `final` stores as used
+and appends a `final-start` record before scoring anything, so that even an
+interrupted run spends the test block. The mark lives in the stores, so no
+later final evaluation can score them again, whatever its state directory.
+It ends with a `final` record holding every number below.
 
 Success, fixed in advance (`[final]` in the configuration), means both:
 
@@ -49,6 +51,7 @@ from autoresearch.scorer.settings import settings_record
 from autoresearch.scorer.state import AcceptedRule
 from autoresearch.scorer.state import ExperimentState
 from autoresearch.scorer.store import Corpus
+from autoresearch.scorer.store import claim_for_final
 from autoresearch.scorer.store import load_corpus
 from autoresearch.scorer.store import write_bytes
 from autoresearch.scorer.store import write_json
@@ -72,6 +75,10 @@ def run_final(
     clean = load_corpus(layout.store("final"), unlock=True)
     require_ast_grep(test.store.canary_dir)
     started = _now()
+    claim_for_final(
+        (test.store.root, clean.store.root),
+        {"state": str(state.root.resolve()), "time": started},
+    )
     ledger.append(
         [
             {

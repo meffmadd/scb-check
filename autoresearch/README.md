@@ -230,8 +230,11 @@ uv run python -m autoresearch.scorer final --state autoresearch/out/state --i-un
 ```
 
 It refuses to run when the ledger holds a final record, checks its
-preconditions, records `final-start`, and only then scores; after that, no
-round and no second final run is accepted. It reports, in `state/final/`
+preconditions, marks the `test` and `final` stores as used (in their
+`store.json`), records `final-start`, and only then scores. After that, no
+round and no second final run is accepted, whatever `--state` is passed: a
+marked store is never opened again, the mark survives rebuilds, and a round
+refuses a data directory whose test store carries it. It reports, in `state/final/`
 and a `final` ledger record:
 
 - success, as fixed in `config.toml`: the auto set's flat-adjusted mean τ on

@@ -29,6 +29,7 @@ from collections.abc import Mapping
 from concurrent.futures import Future
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures import as_completed
+from contextlib import ExitStack
 from contextlib import contextmanager
 from dataclasses import asdict
 from dataclasses import dataclass
@@ -59,6 +60,8 @@ STORE_FORMAT = 1
 _EXTRA_RULES_ENV = "SCB_CHECK_EXTRA_SLOP_RULES"
 _META = "store.json"
 _BUILD_LOCK = ".build.lock"
+_FINAL_LOCK = ".final.lock"
+_SPENT = "final_used"
 
 
 class StoreError(ValueError):
@@ -67,6 +70,10 @@ class StoreError(ValueError):
 
 class StoreLockedError(StoreError):
     """Raised when a locked store is opened without unlocking it."""
+
+
+class StoreSpentError(StoreLockedError):
+    """Raised when a store has already been scored by a final evaluation."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -330,16 +337,19 @@ def _build(  # noqa: PLR0913 - the inputs of one build
     locked: bool,
 ) -> BuildResult:
     identity = current_identity(config)
-    locked = locked or bool((store.read_meta() or {}).get("locked"))
+    previous = store.read_meta() or {}
+    locked = locked or bool(previous.get("locked"))
     reset = _prepare(store, identity)
     # Metadata first, so that a failed check leaves a store, not a directory
-    # that the next build refuses as foreign.
+    # that the next build refuses as foreign. The lock and the final
+    # evaluation's marker survive every rebuild, even a reset.
     store.write_meta(
         {
             "identity": asdict(identity),
             "config": str(config_path),
             "manifests": [str(manifest.path) for manifest in manifests],
             "locked": locked,
+            **({_SPENT: previous[_SPENT]} if _SPENT in previous else {}),
         }
     )
     with rules_file() as native_rules:
@@ -491,6 +501,8 @@ def load_corpus(store_dir: Path, *, unlock: bool = False) -> Corpus:
             f"store at {store.root} is locked: it is read only by the final "
             "evaluation"
         )
+    if unlock and _SPENT in meta:
+        raise StoreSpentError(_spent_message(store, meta[_SPENT]))
     _refuse_extra_rules()
     config_path = Path(str(meta["config"]))
     identity = current_identity(load_config(config_path, Path.cwd()))
@@ -522,6 +534,42 @@ def load_corpus(store_dir: Path, *, unlock: bool = False) -> Corpus:
         contents=MappingProxyType(
             {cid: store.read_content(cid) for cid in content_ids}
         ),
+    )
+
+
+def store_spent(store_dir: Path) -> bool:
+    """Whether a final evaluation has claimed the store."""
+    return _SPENT in (Store(store_dir).read_meta() or {})
+
+
+def claim_for_final(
+    store_dirs: Iterable[Path], record: Mapping[str, str]
+) -> None:
+    """Mark stores as scored by a final evaluation, before it scores them.
+
+    Raises `StoreSpentError` when any store already carries the mark, so no
+    later final evaluation can open them, whatever its state directory. The
+    check and the mark happen under one lock per store.
+    """
+    stores = [Store(path) for path in store_dirs]
+    with ExitStack() as stack:
+        for store in stores:
+            handle = stack.enter_context((store.root / _FINAL_LOCK).open("a"))
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        metas = [store.read_meta() for store in stores]
+        for store, meta in zip(stores, metas, strict=True):
+            if meta is None:
+                raise StoreError(f"no scorer store at {store.root}")
+            if _SPENT in meta:
+                raise StoreSpentError(_spent_message(store, meta[_SPENT]))
+        for store, meta in zip(stores, metas, strict=True):
+            store.write_meta({**(meta or {}), _SPENT: dict(record)})
+
+
+def _spent_message(store: Store, record: object) -> str:
+    return (
+        f"store at {store.root} was already scored by a final evaluation "
+        f"({record}); it can never be scored again"
     )
 
 

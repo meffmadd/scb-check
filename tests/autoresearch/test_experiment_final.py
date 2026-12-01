@@ -1,5 +1,6 @@
 """The final evaluation, its success criterion and the test lock."""
 
+import shutil
 from pathlib import Path
 
 import pytest
@@ -13,6 +14,9 @@ from autoresearch.scorer.ledger import FinalLockError
 from autoresearch.scorer.roles import open_role
 from autoresearch.scorer.state import ExperimentState
 from autoresearch.scorer.store import StoreLockedError
+from autoresearch.scorer.store import StoreSpentError
+from autoresearch.scorer.store import build
+from autoresearch.scorer.store import load_corpus
 
 
 def _accept_good(run: Run) -> None:
@@ -24,11 +28,17 @@ def _fresh(tmp_path: Path, experiment: Experiment) -> Run:
     return Run(experiment, ExperimentState(tmp_path / "state"), tmp_path / "c")
 
 
-def test_a_rising_rule_absent_from_clean_code_succeeds(run: Run) -> None:
-    """A rising rule absent from clean code succeeds."""
-    _accept_good(run)
+@pytest.fixture
+def own(tmp_path: Path, fakes: object) -> Run:  # noqa: ARG001 - activates the fake
+    """A run over stores of its own: a final evaluation spends them."""
+    return _fresh(tmp_path, build_experiment(tmp_path / "x"))
 
-    result = run.final()
+
+def test_a_rising_rule_absent_from_clean_code_succeeds(own: Run) -> None:
+    """A rising rule absent from clean code succeeds."""
+    _accept_good(own)
+
+    result = own.final()
 
     assert result["success"] == {
         "interval_above_zero": True,
@@ -94,42 +104,42 @@ def test_a_rule_common_in_final_clean_code_fails_on_the_ratio(
     assert result["auto"]["clean_rate"] == pytest.approx(0.5)
 
 
-def test_a_second_final_run_is_refused(run: Run) -> None:
+def test_a_second_final_run_is_refused(own: Run) -> None:
     """A second final run is refused."""
-    _accept_good(run)
-    run.final()
+    _accept_good(own)
+    own.final()
 
     with pytest.raises(FinalLockError):
-        run.final()
-    assert len(run.records("final")) == 1
+        own.final()
+    assert len(own.records("final")) == 1
 
 
-def test_a_round_after_the_final_run_is_refused(run: Run) -> None:
+def test_a_round_after_the_final_run_is_refused(own: Run) -> None:
     """A round after the final run is refused."""
-    _accept_good(run)
-    run.final()
-    run.add("other", "auto-other")
+    _accept_good(own)
+    own.final()
+    own.add("other", "auto-other")
 
     with pytest.raises(FinalLockError):
-        run.round()
+        own.round()
 
 
 def test_an_interrupted_final_run_still_spends_the_test_block(
-    run: Run, monkeypatch: pytest.MonkeyPatch
+    own: Run, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """An interrupted final run still spends the test block."""
-    _accept_good(run)
+    _accept_good(own)
 
     def crash(*_: object) -> None:
         raise RuntimeError
 
     monkeypatch.setattr("autoresearch.scorer.final._evaluate", crash)
     with pytest.raises(RuntimeError):
-        run.final()
+        own.final()
     monkeypatch.undo()
 
     with pytest.raises(FinalLockError):
-        run.final()
+        own.final()
 
 
 def test_a_final_run_without_accepted_rules_is_refused_before_the_lock(
@@ -173,3 +183,42 @@ def test_validation_and_gate_stores_hold_only_their_roles(run: Run) -> None:
         "glm:v1",
     ]
     assert sorted(s.name for s in gate.series) == ["big", "small"]
+
+
+def test_a_final_run_from_another_state_is_refused(
+    own: Run, tmp_path: Path
+) -> None:
+    """A final run from another state on the same stores is refused."""
+    _accept_good(own)
+    # The other state holds the same accepted rule, but no final record.
+    other = Run(
+        own.experiment, ExperimentState(tmp_path / "other"), tmp_path / "oc"
+    )
+    shutil.copytree(own.state.root, other.state.root)
+    own.final()
+    other.candidates.mkdir()
+
+    with pytest.raises(FinalLockError):
+        other.round()
+    with pytest.raises(StoreSpentError):
+        other.final()
+    assert other.records("final-start") == []
+
+
+def test_rebuilding_a_spent_store_keeps_it_spent(own: Run) -> None:
+    """Rebuilding a spent store keeps it spent."""
+    _accept_good(own)
+    own.final()
+    layout = own.experiment.layout
+    config = own.experiment.root / "scb-check.toml"
+    config.write_text('exclude = ["**/other/**"]\n', encoding="utf-8")
+
+    for role in ("test", "final"):
+        build(
+            layout.store(role),
+            tuple(sorted(layout.manifests(role).glob("*.toml"))),
+            config,
+            jobs=1,
+        )
+        with pytest.raises(StoreSpentError):
+            load_corpus(layout.store(role), unlock=True)
