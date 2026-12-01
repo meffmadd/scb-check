@@ -1113,3 +1113,52 @@ def test_a_restricted_round_tells_proposers_names_and_no_number(
         "plain": "accepted",
     }
     assert re.search(r"\d", json.dumps(result["verdicts"])) is None
+
+
+# -- review findings (#42, fifth round) ---------------------------------------
+
+NESTED_FUNCTIONS = """def main():
+    def load():
+        return "the shared message text"
+
+    def save():
+        return "the shared message text"
+
+    return load, save
+"""
+
+CLASS_IN_A_FUNCTION = """def build():
+    class A:
+        def one(self):
+            return "the shared message text"
+
+        def two(self):
+            return "the shared message text"
+
+    return A
+"""
+
+
+@pytest.mark.parametrize(
+    "code",
+    [NESTED_FUNCTIONS, CLASS_IN_A_FUNCTION],
+    ids=["nested-functions", "class-in-a-function"],
+)
+def test_functions_inside_one_outer_function_are_compared_unseen(
+    store_of: Callable[..., Corpus], tmp_path: Path, code: str
+) -> None:
+    """The unit is the outermost function: comparing what it holds passes.
+
+    A known limit (README, "What locality cannot see"): the copy of an
+    earlier function's literal survives when both functions sit in one.
+    """
+    result = _measure(
+        store_of, tmp_path, COPY_IN_EARLIER_FUNCTION, FUNCTION, app=code
+    )
+
+    assert (
+        result["matches"],
+        result["survived"],
+        result["extra"],
+        result["pass"],
+    ) == (1, 1, 0, True)

@@ -997,7 +997,14 @@ In the pilot's transcript, confirm that no web tool was available or used:
   match in 151 passes; 3 in 45 fails). Signals inside one function that
   correlate with module size (a function referencing many module
   constants) and names that only appear in late features pass too;
-  `trend` and `clean-ratio` have to stop them.
+  `trend` and `clean-ratio` have to stop them. Functions nested in one
+  outer function share its unit, so a rule that compares them passes: a
+  literal copied between `load` and `save` defined inside `def main():`,
+  or between two methods of a class defined inside a function, survives
+  (1 of 1 match, no extra). So the approved function brief's sentence "A
+  rule that compares a function with another one, or that looks at the
+  position in the module, will fail `locality`" does not hold for
+  functions nested in one outer function; the brief is unchanged.
 - **Scratch space.** `work/` is saved and uploaded in full at every
   increment, within its limits (see
   [What comes back](#what-comes-back-and-its-limits)). The upload guard
