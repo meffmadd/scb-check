@@ -277,6 +277,10 @@ real experiment's.
 uv run python -m autoresearch.scorer final --state autoresearch/out/state --i-understand-this-runs-once
 ```
 
+After a proposer run, pass the proposers' evaluation state instead:
+`--state autoresearch/out/proposers/current/evaluation` (see
+[The whole experiment, in order](#the-whole-experiment-in-order)).
+
 It refuses to run when the ledger holds a final record, checks its
 preconditions, marks the `test` and `final` stores as used (in their
 `store.json`), records `final-start`, and only then scores. After that, no
@@ -304,6 +308,70 @@ to 5 candidates per outbox by number, runs a round (#40) on them and saves
 the new state. It never calls `final`. Settings (proposers, candidates per
 proposer, minutes per run, model, effort, the pinned versions) are in
 [`proposers.toml`](proposers.toml).
+
+### The whole experiment, in order
+
+The experimenter's steps, each explained in the section named. Only steps 3
+and 4 use the subscription token.
+
+1. **Build and check the image** ([Build and check the image](#build-and-check-the-image)).
+
+   ```bash
+   uv run python -m autoresearch.proposers image
+   uv run python -m autoresearch.proposers check
+   ```
+
+2. **Create the token** ([Prerequisites](#prerequisites)). Run
+   `claude setup-token` in your own terminal, then export the value in the
+   one shell that will run `increment`. Do not put it in a shell profile, a
+   file or a command argument.
+
+   ```bash
+   export CLAUDE_CODE_OAUTH_TOKEN=...
+   ```
+
+3. **Pilot with one proposer, then discard it** ([A pilot](#a-pilot)).
+   Before discarding, read the transcript under
+   `autoresearch/out/pilot/current/transcripts/` (or
+   `autoresearch/out/pilot/attempts/` if the increment did not finish) and
+   the sandbox log
+   (`openshell logs autoresearch-p1`): the run must have reached the API,
+   and the log lists any endpoint the policy denied.
+
+   ```bash
+   sed 's/^proposers = 3/proposers = 1/' autoresearch/proposers.toml > /tmp/pilot.toml
+   uv run python -m autoresearch.proposers increment --proposers /tmp/pilot.toml --state autoresearch/out/pilot
+   uv run python -m autoresearch.proposers cleanup --proposers /tmp/pilot.toml --state autoresearch/out/pilot --discard-state
+   ```
+
+4. **Run increments** ([Run increments](#run-increments)). Exit status 75
+   means a proposer hit the subscription limit: the increment was discarded
+   and the same command can be run again later. Repeat until the budget or
+   the cap is used up.
+
+   ```bash
+   uv run python -m autoresearch.proposers increment --count 5 --cap 120
+   ```
+
+5. **Delete the sandboxes**, keeping the saved state.
+
+   ```bash
+   uv run python -m autoresearch.proposers cleanup
+   ```
+
+6. **Run the final evaluation, once**
+   ([The final evaluation](#the-final-evaluation)). It cannot be repeated:
+   it marks the test and final stores as used before it scores. The state is
+   the proposers' evaluation state, not the `autoresearch/out/state` of
+   hand-run rounds.
+
+   ```bash
+   uv run python -m autoresearch.scorer final --state autoresearch/out/proposers/current/evaluation --i-understand-this-runs-once
+   ```
+
+   The result is in `autoresearch/out/proposers/current/evaluation/final/`,
+   and the accepted rules to read are in
+   `autoresearch/out/proposers/current/evaluation/rules/`.
 
 ### Prerequisites
 
