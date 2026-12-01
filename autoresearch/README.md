@@ -13,6 +13,11 @@ Slice 2 (#40) is the **evaluation layer**: data roles, the clean corpus,
 acceptance gates, the ledger and the final evaluation. See
 [Evaluate candidate rules](#evaluate-candidate-rules).
 
+Slice 3 (#41) runs **proposers**: headless Claude Code runs in OpenShell
+sandboxes that see only the training problem and the visible clean project,
+driven one increment at a time by a plain script. See
+[Run the proposers](#run-the-proposers).
+
 Everything the scorer writes goes under `autoresearch/out/`, which is
 gitignored. Never commit stores, reports, ledgers, the clean corpus or
 benchmark code. Two generated files are committed:
@@ -289,6 +294,163 @@ and a `final` ledger record:
   ratio, one example match) and the share of rules whose own test τ is
   positive.
 
+## Run the proposers
+
+`python -m autoresearch.proposers` (code in [`proposers/`](proposers/)) runs
+the experiment one increment at a time. An increment copies the saved state,
+syncs it into one OpenShell sandbox per proposer, starts a headless Claude
+Code run with the [brief](proposers/brief.md) in each (in parallel), takes up
+to 5 candidates per outbox by number, runs a round (#40) on them and saves
+the new state. It never calls `final`. Settings (proposers, candidates per
+proposer, minutes per run, model, effort, the pinned versions) are in
+[`proposers.toml`](proposers.toml).
+
+### Prerequisites
+
+- Docker and the local OpenShell gateway (`openshell status` shows
+  `Connected`).
+- The six role stores, built by `stores` with their roles recorded.
+- `CLAUDE_CODE_OAUTH_TOKEN` in the environment of the shell that runs
+  `increment`, created by the experimenter with `claude setup-token`. The
+  script reads it at run time and sends it to each run on standard input;
+  it is never part of the image, an upload, an argument, the state, a
+  transcript or an error message (any occurrence in output, transcripts and
+  downloaded files is replaced by `[redacted]`).
+
+### Build and check the image
+
+```bash
+uv run python -m autoresearch.proposers image   # docs, build context, docker build
+uv run python -m autoresearch.proposers check   # throwaway sandbox, scripted checks
+```
+
+`image` builds `autoresearch-proposer:1` from
+[`proposers/image/Dockerfile`](proposers/image/Dockerfile): Ubuntu 24.04
+(OpenShell's base, by digest), Python 3.12, uv, scb-check at the pinned
+commit of `main` with ast-grep from its Python package, the scorer and the
+preflight tool, and Claude Code's native binary at the pinned version
+(checked against the npm registry's SHA-512). It also downloads ast-grep's
+rule documentation at a pinned commit to `out/proposers-docs/`. `/usr/bin/sg`
+in the image is the Linux group utility; scb-check falls back to the
+package's binary, and proposers call `ast-grep`.
+
+`check` creates `autoresearch-check` under the network policy
+([`proposers/policy.yaml`](proposers/policy.yaml): the default filesystem
+layout plus `/opt`, and `api.anthropic.com:443` for `/usr/local/bin/claude`
+only), syncs the real visible data into it and checks the tools, the
+layout, that no file holds held-out content, read-only restoration,
+scb-check's ast-grep fallback, a preflight report, that python reaches no
+host (not even the Anthropic API), and that a value sent on standard input
+arrives intact and appears in no sandbox log. It never starts a Claude
+session, and it deletes the sandbox (`--keep` keeps it). It exits 1 if a
+check fails.
+
+### Run increments
+
+```bash
+uv run python -m autoresearch.proposers increment                 # one increment
+uv run python -m autoresearch.proposers increment --count 5 --cap 120
+uv run python -m autoresearch.proposers cleanup                   # delete the sandboxes
+uv run python -m autoresearch.proposers cleanup --discard-state --state DIR
+```
+
+Each increment prints, as JSON, its number, the total of distinct candidates
+evaluated, the number accepted, the number of increments in a row without
+an acceptance, each run's exit status and each candidate's verdict.
+`--count N` runs up to N increments and stops at the first failure. `--cap N`
+refuses to start an increment once N candidates were evaluated.
+
+Exit status: 0 done; 2 an error, with the saved state unchanged; 3 the cap
+is reached; 75 a proposer hit the subscription limit, the increment was
+discarded, and the command can simply be run again later.
+
+The default state is `autoresearch/out/proposers`:
+
+```
+current -> generations/NNNN    the saved state
+generations/NNNN/
+  run.json                     image ID, Claude Code version, scb-check commit,
+                               model, effort, digests of proposers.toml,
+                               config.toml, splits.toml and the brief
+  progress.json                increments, evaluated, accepted, dry streak
+  history.jsonl                every submitted candidate: increment, proposer,
+                               number, rule text, verdict (no numbers)
+  proposers/<p>/notes.md, work/
+  evaluation/                  #40's state: ledger.jsonl, rules/, verdicts/
+  transcripts/increment-NNNN/<p>.jsonl
+attempts/                      transcripts of increments that did not finish
+```
+
+An increment works on a copy of the current generation and switches the
+`current` link only after the round and every other step have completed, so
+an interruption or failure at any point leaves the saved state byte-identical.
+The run record is written by the first increment; a later increment refuses
+to run when the image, versions, model, effort or any of those files differ.
+The final evaluation, run once by the experimenter, reads the evaluation
+state: `final --state autoresearch/out/proposers/current/evaluation`.
+
+### Sandboxes
+
+One long-lived sandbox per proposer (`autoresearch-p1` ...), created from the
+image when missing, so a lost sandbox is recreated from the saved state. The
+layout, a contract with the brief:
+
+| Path in sandbox | Contents | Writable by proposer |
+|---|---|---|
+| `train/mvvault/<model>/checkpoint_<n>/` | training snapshots, vendored directories excluded | no |
+| `clean/nox/` | the visible clean project | no |
+| `native_rules/` | the bundled ast-grep rules | no |
+| `docs/ast-grep/` | ast-grep rule documentation | no |
+| `accepted/` | accepted auto rules, as candidate folders | no |
+| `verdicts.jsonl` | every proposer's submitted rules with verdicts | no |
+| `notes.md` | this proposer's private notes | yes |
+| `work/` | scratch space, kept across increments | yes |
+| `outbox/1` ... `outbox/5` | this increment's candidates | yes |
+
+Every sync replaces all of these from the host: read-only paths from their
+sources (and makes them read-only), `notes.md` and `work/` from the saved
+state, and an empty outbox. Uploads are assembled from an explicit
+allowlist (the train and visible role manifests, the bundled rules, the
+documentation, the saved state). Before anything is uploaded, the guard
+refuses the whole upload if any file's SHA-256 equals a Python content of
+the validation, test, gate or final store that is not also in the train or
+visible store. Downloads keep only folders and regular files.
+
+A run is `claude -p <brief> --model <model> --effort <effort>
+--dangerously-skip-permissions --output-format stream-json --verbose`,
+inside the sandbox only, with a fresh home directory (no memory but
+`notes.md`), non-essential traffic disabled and the time limit from
+`proposers.toml`. A run that fails or times out still contributes its outbox.
+
+### Preflight
+
+`preflight outbox/<n>` (inside the sandbox) runs #40's `format` check, with
+the native ids and the ids in `accepted/` as taken ids, and then, if the rule
+file can be scanned, reports on the data the proposer sees: the lines the rule
+flags in `train/mvvault/` and the share already flagged by native or accepted
+rules, its rate there and in `clean/nox/`, and the flagged share at each
+checkpoint of both training series. It prints no τ and no verdict of a
+hidden gate. It works on stores it builds from the sandbox's own files
+(`preflight --prepare`, run at every sync).
+
+### A pilot
+
+The live pilot (one increment, one proposer, discarded afterwards) is the
+experimenter's step:
+
+```bash
+sed 's/^proposers = 3/proposers = 1/' autoresearch/proposers.toml > /tmp/pilot.toml
+export CLAUDE_CODE_OAUTH_TOKEN=...   # from `claude setup-token`, in this shell only
+uv run python -m autoresearch.proposers increment --proposers /tmp/pilot.toml --state autoresearch/out/pilot
+uv run python -m autoresearch.proposers cleanup --proposers /tmp/pilot.toml --state autoresearch/out/pilot --discard-state
+```
+
+It shows what the script cannot show without a token: that Claude Code
+accepts the token in the sandbox, reaches the API under the policy with
+non-essential traffic disabled (the sandbox log, `openshell logs
+autoresearch-p1`, lists any denied endpoint), how a subscription-limit error
+looks in the transcript, and the time a run takes.
+
 ## Known limits
 
 - **Global `sg`.** The store identity records the version of the
@@ -316,3 +478,20 @@ and a `final` ledger record:
 - **Stores built before roles were recorded** carry no role and refuse
   candidate rules. Run `stores` again; it analyses nothing new and records
   each store's role.
+- **Subscription-limit detection.** A limit is recognised by the wording of
+  Claude Code's final error (`usage limit`, `hit your limit`, ...) in the
+  `result` message or in non-JSON output. The wording is not verified
+  against a real limit; check the pilot's transcript if a limit ends a run
+  without exit status 75.
+- **The token inside the sandbox.** Claude's tools inherit its environment,
+  so a proposer can read the token. Only its literal occurrences are
+  redacted from what comes back; an encoded copy written to `notes.md` or
+  `work/` would be saved. The network policy lets only Claude Code reach
+  only the Anthropic API.
+- **Rule ids.** The brief says an id starts with `auto-`; `format` also
+  requires lowercase hyphenated words. Preflight reports a violation.
+- **Scratch space.** `work/` is saved and uploaded in full at every
+  increment; it has no size limit. The upload guard covers it too: if a
+  proposer writes a file whose bytes equal a held-out Python file (only
+  plausible for a trivial file), every later increment stops with the
+  file's name until it is removed from `current/proposers/<p>/work/`.
