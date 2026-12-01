@@ -10,6 +10,7 @@ every candidate scan uses the real binary.
 from __future__ import annotations
 
 import json
+import re
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -472,7 +473,7 @@ def _round(
     root: Path,
     level: str | None,
     rules: dict[str, tuple[str, str, str]] | None = None,
-) -> Run:
+) -> tuple[Run, dict[str, Any]]:
     settings = write_settings(
         root / "config.toml",
         locality=None
@@ -483,6 +484,7 @@ def _round(
             "max_extra": 0.05,
             "max_match_lines": 1,
         },
+        all_failed_gates=level is not None,
     )
     run = Run(real, ExperimentState(root / "state"), root / "candidates")
     candidates = rules or {
@@ -496,8 +498,7 @@ def _round(
         for index in range(2):
             (folder / "positive" / f"p{index}.py").write_text(positive)
             (folder / "negative" / f"n{index}.py").write_text(negative)
-    run.round(settings)
-    return run
+    return run, run.round(settings)
 
 
 def _verdict_file(run: Run) -> dict[str, dict[str, Any]]:
@@ -509,7 +510,7 @@ def test_at_level_file_both_families_are_accepted_without_locality(
     real: Experiment, tmp_path: Path
 ) -> None:
     """Without the table nothing changes: no locality values anywhere."""
-    run = _round(real, tmp_path, None)
+    run, _ = _round(real, tmp_path, None)
 
     verdicts = _verdict_file(run)
     assert {name: entry["verdict"] for name, entry in verdicts.items()} == {
@@ -528,7 +529,7 @@ def test_both_families_fail_locality_and_a_plain_rule_is_accepted(
     real: Experiment, tmp_path: Path, level: str
 ) -> None:
     """At a restricted level the accepted families get `locality`, first."""
-    run = _round(real, tmp_path, level)
+    run, _ = _round(real, tmp_path, level)
 
     verdicts = _verdict_file(run)
     assert {name: entry["verdict"] for name, entry in verdicts.items()} == {
@@ -1069,7 +1070,7 @@ def test_rules_flagging_the_same_lines_get_their_own_locality(
         ),
     }
 
-    run = _round(real, tmp_path, "function", rules)
+    run, _ = _round(real, tmp_path, "function", rules)
 
     verdicts = _verdict_file(run)
     assert verdicts["late"]["verdict"] == "locality"
@@ -1078,3 +1079,37 @@ def test_rules_flagging_the_same_lines_get_their_own_locality(
         0.0,
         1.0,
     )
+
+
+def test_a_negation_trick_shows_as_extra_at_line_too(
+    gate: Callable[[str, Locality], dict[str, Any]],
+) -> None:
+    """Each function name line alone looks uncalled: extra matches, a failure."""
+    result = gate(NEVER_CALLED, LINE)
+
+    assert result["survival"] == 1.0
+    assert result["extra"] > 0
+    assert result["pass"] is False
+
+
+def test_one_line_matches_survive_with_a_wider_line_limit(
+    gate: Callable[[str, Locality], dict[str, Any]],
+) -> None:
+    """Windows of one and two lines: one-line matches keep their window."""
+    result = gate(PLAIN, Locality("line", 0.95, 0.05, 2))
+
+    assert (result["matches"], result["survived"], result["extra"]) == (3, 3, 0)
+
+
+def test_a_restricted_round_tells_proposers_names_and_no_number(
+    real: Experiment, tmp_path: Path
+) -> None:
+    """The verdicts that reach verdicts.jsonl name gates and hold no digit."""
+    _, result = _round(real, tmp_path, "function")
+
+    assert result["verdicts"] == {
+        "copy": "locality",
+        "late": "locality",
+        "plain": "accepted",
+    }
+    assert re.search(r"\d", json.dumps(result["verdicts"])) is None

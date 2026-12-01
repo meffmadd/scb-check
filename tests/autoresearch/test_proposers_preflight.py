@@ -11,6 +11,7 @@ from experiment_support import candidate
 from proposer_support import World
 from proposer_support import make_world
 from scorer_support import RULE_A
+from scorer_support import FakeSg
 from scorer_support import Fakes
 
 from autoresearch.proposers import layout as sandbox
@@ -305,3 +306,102 @@ def test_the_commands_the_brief_names_are_the_layouts_commands(
 
     assert named == set(sandbox.COMMANDS)
     assert _brief_paths(BRIEFS[level]) == _brief_paths()
+
+
+_COPY_RULE = r"""id: auto-copied-literal
+language: python
+severity: info
+message: A string copied from an earlier function drifts; name it once.
+rule:
+  kind: string
+  pattern: $S
+  regex: "^[\"'][^\"']{12,}[\"']$"
+  inside:
+    kind: function_definition
+    stopBy: end
+    follows:
+      stopBy: end
+      kind: function_definition
+      has: {stopBy: end, pattern: $S}
+"""
+_PLAIN_RULE = """id: auto-none-equality
+language: python
+severity: info
+message: Compare with None by identity, `is None`.
+rule:
+  pattern: $A == None
+"""
+_TRAIN_CODE = """def load(path):
+    if path == None:
+        raise ValueError("a path is required here")
+    return path
+
+
+def save(path):
+    if path == None:
+        raise ValueError("a path is required here")
+    return path
+"""
+
+
+@pytest.mark.parametrize(
+    ("rule", "positive", "negative", "expected"),
+    [
+        (
+            _COPY_RULE,
+            'def a():\n    return "a long shared text"\n\n\n'
+            'def b():\n    return "a long shared text"\n',
+            'def a():\n    return "a long shared text"\n',
+            "train/mvvault/: 0 of 1 matches survive (0.00%), 0 extra",
+        ),
+        (
+            _PLAIN_RULE,
+            "flag = x == None\n",
+            "flag = x is None\n",
+            "train/mvvault/: 2 of 2 matches survive (100.00%), 0 extra",
+        ),
+    ],
+    ids=["copy", "plain"],
+)
+def test_preflight_measures_locality_with_the_real_ast_grep(  # noqa: PLR0913 - the case and fixtures
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    rule: str,
+    positive: str,
+    negative: str,
+    expected: str,
+) -> None:
+    """On real code the report shows what the gate will see at level function."""
+    monkeypatch.delenv("SCB_CHECK_EXTRA_SLOP_RULES", raising=False)
+    monkeypatch.setattr("scb_check.pipeline.run_sg", FakeSg())
+    monkeypatch.setattr(
+        "autoresearch.proposers.preflight.configure_logging", lambda _: None
+    )
+    root = tmp_path / "sandbox"
+    checkpoint = root / "train" / "mvvault" / "glm" / "checkpoint_1"
+    checkpoint.mkdir(parents=True)
+    (checkpoint / "m.py").write_text(_TRAIN_CODE, encoding="utf-8")
+    (root / "clean" / "nox" / "nox").mkdir(parents=True)
+    (root / "clean" / "nox" / "nox" / "__init__.py").write_text("ok = 1\n")
+    (root / "accepted").mkdir()
+    folder = root / "outbox" / "1"
+    for kind, text in (("positive", positive), ("negative", negative)):
+        (folder / kind).mkdir(parents=True)
+        for index in range(2):
+            (folder / kind / f"{kind[0]}{index}.py").write_text(text)
+    (folder / "rule.yml").write_text(rule, encoding="utf-8")
+    config = tmp_path / "scb-check.toml"
+    config.write_text("exclude = []\n", encoding="utf-8")
+    monkeypatch.setenv("PREFLIGHT_ROOT", str(root))
+    monkeypatch.setenv("PREFLIGHT_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setenv("PREFLIGHT_CONFIG", str(config))
+    monkeypatch.chdir(root)
+    text = PRESETS["function"].read_text("utf-8")
+
+    assert main(["--prepare", "--settings-text", text]) == 0
+    assert main(["outbox/1"]) == 0
+
+    report_text = capsys.readouterr().out
+    assert "format: passes" in report_text
+    assert expected in report_text
