@@ -893,3 +893,28 @@ def test_a_content_ast_grep_cannot_read_whole_adds_no_fragment(
 
     assert (result["matches"], result["survived"], result["extra"]) == (1, 1, 0)
     assert result["unusable_contents"] == 1
+
+
+@pytest.mark.parametrize("locality", [FUNCTION, LINE])
+def test_a_content_with_carriage_return_line_breaks_adds_no_fragment(
+    store_of: Callable[..., Corpus], tmp_path: Path, locality: Locality
+) -> None:
+    """scb-check counts lone CR as a line break, ast-grep does not.
+
+    The store keeps such a file; its line numbers mean nothing to ast-grep,
+    so none of its matches survives and it gives no window or unit.
+    """
+    old_mac = b"def f(x):\r    return x == None\r\r\rdef g(y):\r    return y == None\r"
+    result = _measure(
+        store_of,
+        tmp_path,
+        PLAIN,
+        locality,
+        ok="def h(z):\n    return z == None\n",
+        mac=old_mac,
+    )
+
+    assert result["unusable_contents"] == 1
+    assert result["survived"] == 1
+    assert result["extra"] == 0
+    assert result["matches"] == 1 + result["unusable_matches"]
