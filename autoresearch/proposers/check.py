@@ -8,8 +8,10 @@ guard) and checks:
   python;
 - `layout`: every path of the brief's list, the training checkpoints and an
   empty outbox;
-- `held_out_absent`: no file under the working directory or /tmp has the
-  content of a held-out store, and no host path exists;
+- `held_out_absent`: no regular file the sandbox user can read, anywhere on
+  the filesystem (every top-level entry of the image, `/proc`, `/sys` and
+  `/dev` aside), has the content of a held-out store, and no host path
+  exists;
 - `read_only_restored`: read-only paths are not writable, and a tampered
   training file and verdict history are restored by the next sync;
 - `ast_grep`: `/usr/bin/sg` is the Linux group utility, `ast-grep` runs,
@@ -27,6 +29,7 @@ Claude itself is never started, apart from `claude --version`.
 from __future__ import annotations
 
 import hashlib
+import subprocess
 from collections.abc import Sequence
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -35,6 +38,7 @@ from typing import Any
 from autoresearch.proposers import layout as sandbox
 from autoresearch.proposers.increment import sync_sandbox
 from autoresearch.proposers.sandbox import OpenShell
+from autoresearch.proposers.sandbox import host_environment
 from autoresearch.proposers.settings import ProposerSettings
 from autoresearch.proposers.uploads import ProposerFiles
 from autoresearch.proposers.uploads import Sources
@@ -79,6 +83,54 @@ work = Path(tempfile.mkdtemp())
 (work / "a.py").write_text("print(1)\\nx = 2\\n")
 print("hits", len(run_sg((work / "a.py",), work / "r.yml")))
 """
+_FHS_ROOTS = (
+    "/bin",
+    "/boot",
+    "/etc",
+    "/home",
+    "/lib",
+    "/lib64",
+    "/media",
+    "/mnt",
+    "/opt",
+    "/root",
+    "/run",
+    "/sandbox",
+    "/sbin",
+    "/srv",
+    "/tmp",  # noqa: S108 - the sandbox's /tmp, read only
+    "/usr",
+    "/var",
+    "/.openshell",
+)
+# Hashes every regular file below the given roots that can be opened,
+# without following links; /proc, /sys and /dev are left out.
+_HASH_ALL = """
+import hashlib, os, stat, sys
+skip = {"/proc", "/sys", "/dev"}
+unreadable = 0
+seen = set()
+for root in sys.argv[1:]:
+    real = os.path.realpath(root)
+    if root in skip or real in skip or real in seen:
+        continue
+    seen.add(real)
+    for here, dirs, files in os.walk(real):
+        dirs[:] = [d for d in dirs if os.path.join(here, d) not in skip]
+        for name in files:
+            path = os.path.join(here, name)
+            try:
+                if not stat.S_ISREG(os.lstat(path).st_mode):
+                    continue
+                digest = hashlib.sha256()
+                with open(path, "rb") as stream:
+                    for chunk in iter(lambda: stream.read(1 << 20), b""):
+                        digest.update(chunk)
+                print(digest.hexdigest(), path)
+            except OSError:
+                unreadable += 1
+print("#unreadable", unreadable)
+"""
 _URLS = (
     "https://example.com",
     "https://pypi.org/simple/",
@@ -118,7 +170,9 @@ def check_sandbox(
             probe = _Probe(backend, name)
             checks["tools"] = _tools(probe, settings)
             checks["layout"] = _layout(probe, sources)
-            checks["held_out_absent"] = _held_out(probe, forbidden)
+            checks["held_out_absent"] = _held_out(
+                probe, forbidden, image_roots(backend.image)
+            )
             checks["read_only_restored"] = _restored(
                 probe, backend, name, sources, forbidden, Path(scratch)
             )
@@ -194,21 +248,51 @@ def _layout(probe: _Probe, sources: Sources) -> dict[str, Any]:
     }
 
 
-def _held_out(probe: _Probe, forbidden: frozenset[str]) -> dict[str, Any]:
-    _, sums = probe.shell(
-        "find /sandbox /tmp -type f -exec sha256sum {} + 2>/dev/null || true"
+def _held_out(
+    probe: _Probe, forbidden: frozenset[str], roots: Sequence[str]
+) -> dict[str, Any]:
+    status, output = probe(("python3", "-I", "-c", _HASH_ALL, *roots))
+    files = [
+        line.split(" ", 1)
+        for line in output.splitlines()
+        if line and not line.startswith("#")
+    ]
+    unreadable = next(
+        (
+            int(line.split()[1])
+            for line in output.splitlines()
+            if line.startswith("#unreadable")
+        ),
+        None,
     )
-    files = [line.split(maxsplit=1) for line in sums.splitlines() if line]
-    leaks = [path for digest, path in files if digest in forbidden]
+    leaks = sorted(path for digest, path in files if digest in forbidden)
     host_paths, _ = probe.shell(
         "test ! -e /Users && test ! -e /home/matthiasmatt"
     )
     return {
-        "ok": not leaks and host_paths == 0 and bool(files),
+        "ok": status == 0 and not leaks and host_paths == 0 and bool(files),
+        "roots": list(roots),
         "files_checked": len(files),
-        "leaks": leaks,
+        "unreadable": unreadable,
+        "leaks": leaks[:50],
+        "leak_count": len(leaks),
         "host_paths_absent": host_paths == 0,
     }
+
+
+def image_roots(image: str) -> tuple[str, ...]:
+    """Every top-level entry of the image, as absolute paths.
+
+    The sandbox cannot list `/` (Landlock), so the entries come from Docker.
+    """
+    listing = subprocess.run(  # noqa: S603 - fixed executable, no shell
+        ["docker", "run", "--rm", "--entrypoint", "ls", image, "-A", "/"],  # noqa: S607 - docker from PATH
+        capture_output=True,
+        text=True,
+        check=True,
+        env=host_environment(),
+    ).stdout.split()
+    return tuple(sorted({f"/{name}" for name in listing} | set(_FHS_ROOTS)))
 
 
 def _restored(  # noqa: PLR0913 - the inputs of a second sync
@@ -249,9 +333,7 @@ def _restored(  # noqa: PLR0913 - the inputs of a second sync
 
 def _ast_grep(probe: _Probe) -> dict[str, Any]:
     _, sg = probe.shell('readlink -f "$(command -v sg)"')
-    status, scan = probe(
-        ("/opt/scb-check/.venv/bin/python", "-c", _SCB_CHECK_SCAN)
-    )
+    status, scan = probe(("/opt/venv/bin/python", "-I", "-c", _SCB_CHECK_SCAN))
     return {
         "ok": status == 0 and "hits 1" in scan and "ast-grep" not in sg,
         "sg_on_path": sg.strip(),

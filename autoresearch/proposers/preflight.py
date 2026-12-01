@@ -19,6 +19,7 @@ run at every sync), with the scb-check configuration of the real stores.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 from collections.abc import Sequence
@@ -33,7 +34,6 @@ from autoresearch.scorer.rates import union_lines
 from autoresearch.scorer.scoring import RuleSet
 from autoresearch.scorer.scoring import evaluate
 from autoresearch.scorer.settings import load_settings
-from autoresearch.scorer.splits import dump_toml
 from autoresearch.scorer.store import Corpus
 from autoresearch.scorer.store import build
 from autoresearch.scorer.store import load_corpus
@@ -93,10 +93,16 @@ def prepare(root: Path, cache: Path, config: Path) -> tuple[Corpus, Corpus]:
 def _manifest(
     path: Path, steps: list[str], series: dict[str, dict[str, str]]
 ) -> Path:
-    write_bytes(
-        path,
-        dump_toml({"steps": steps, "series": series}).encode("utf-8"),
-    )
+    """Write a manifest in the scorer's format (JSON strings are TOML strings)."""
+    lines = [f"steps = {json.dumps(steps)}", ""]
+    for name, entries in series.items():
+        lines.append(f"[series.{json.dumps(name)}]")
+        lines.extend(
+            f"{json.dumps(step)} = {json.dumps(where)}"
+            for step, where in entries.items()
+        )
+        lines.append("")
+    write_bytes(path, "\n".join(lines).encode("utf-8"))
     return path
 
 

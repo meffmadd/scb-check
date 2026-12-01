@@ -394,19 +394,32 @@ uv run python -m autoresearch.proposers check   # throwaway sandbox, scripted ch
 
 `image` builds `autoresearch-proposer:1` from
 [`proposers/image/Dockerfile`](proposers/image/Dockerfile): Ubuntu 24.04
-(OpenShell's base, by digest), Python 3.12, uv, scb-check at the pinned
-commit of `main` with ast-grep from its Python package, the scorer and the
-preflight tool, and Claude Code's native binary at the pinned version
-(checked against the npm registry's SHA-512). It also downloads ast-grep's
-rule documentation at a pinned commit to `out/proposers-docs/`. `/usr/bin/sg`
-in the image is the Linux group utility; scb-check falls back to the
-package's binary, and proposers call `ast-grep`.
+(OpenShell's base, by digest), Python 3.12, scb-check at the pinned commit
+of `main` with ast-grep from its Python package in `/opt/venv`, the
+preflight tool with only the scorer modules it imports, and Claude Code's
+native binary at the pinned version (checked against the npm registry's
+SHA-512). It also downloads ast-grep's rule documentation at a pinned commit
+to `out/proposers-docs/`. `/usr/bin/sg` in the image is the Linux group
+utility; scb-check falls back to the package's binary, and proposers call
+`ast-grep`.
+
+The image holds **no Python source**. Several held-out clean projects are
+standard-library modules (both stdlib halves) or Python packages (`rich` is a
+typer dependency), so their sources would otherwise be readable in every
+sandbox. The standard library and the virtual environment are compiled to
+sourceless bytecode and every `.py` file is deleted in the layer that
+creates it; `rich` is left out (preflight never imports typer). The image
+also holds no scb-check sources, README or docs (the package metadata keeps
+its headers only), no corpus, split or role code, and of the stores'
+scb-check configuration only its excludes.
 
 `check` creates `autoresearch-check` under the network policy
 ([`proposers/policy.yaml`](proposers/policy.yaml): the default filesystem
 layout plus `/opt`, and `api.anthropic.com:443` for `/usr/local/bin/claude`
 only), syncs the real visible data into it and checks the tools, the
-layout, that no file holds held-out content, read-only restoration,
+layout, that no regular file the sandbox user can read anywhere on the
+filesystem (every top-level entry of the image; `/proc`, `/sys` and `/dev`
+aside) has the bytes of a held-out Python file, read-only restoration,
 scb-check's ast-grep fallback, a preflight report, that python reaches no
 host (not even the Anthropic API), and that a value sent on standard input
 arrives intact and appears in no sandbox log. It never starts a Claude

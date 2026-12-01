@@ -3,10 +3,15 @@
 The build context is assembled under `autoresearch/out/proposers-build/`:
 
 - `scb-check.tar`: `git archive` of the pinned scb-check commit;
-- `autoresearch/`: the scorer and the preflight tool (code and `config.toml`);
-- `scb-check.toml`: the scb-check configuration the train store was built
-  with, so preflight analyses training code as the stores do;
+- `autoresearch/`: the preflight tool and the scorer modules it imports
+  (`IMAGE_MODULES`) with `config.toml`, and nothing else: no corpus, split
+  or role code, which would name the hidden clean projects;
+- `scb-check.toml`: only the excludes of the configuration the train store
+  was built with (its comments name benchmark runs), so preflight analyses
+  training code as the stores do;
 - `Dockerfile`.
+
+The image compiles all Python to sourceless bytecode; see the Dockerfile.
 
 The documentation is the Markdown of ast-grep's website (`website/guide/`
 and `website/reference/`) at a pinned commit, kept under
@@ -17,6 +22,7 @@ Only `.md` files with plain relative names are extracted from the download.
 from __future__ import annotations
 
 import io
+import json
 import shutil
 import subprocess
 import tarfile
@@ -27,6 +33,7 @@ from pathlib import PurePosixPath
 from autoresearch.proposers.settings import ProposerSettings
 from autoresearch.scorer.roles import DataLayout
 from autoresearch.scorer.store import Store
+from scb_check.config import load_config
 
 PACKAGE = Path(__file__).resolve().parent
 DOCKERFILE = PACKAGE / "image" / "Dockerfile"
@@ -37,10 +44,19 @@ _DOCS_URL = (
     "https://codeload.github.com/ast-grep/ast-grep.github.io/tar.gz/{commit}"
 )
 _DOCS_SECTIONS = ("website/guide/", "website/reference/")
-_IMAGE_CODE = (
+IMAGE_MODULES = (
     "__init__.py",
     "config.toml",
-    "scorer",
+    "scorer/__init__.py",
+    "scorer/astgrep.py",
+    "scorer/candidates.py",
+    "scorer/manifests.py",
+    "scorer/rates.py",
+    "scorer/scoring.py",
+    "scorer/settings.py",
+    "scorer/store.py",
+    "scorer/submissions.py",
+    "scorer/trend.py",
     "proposers/__init__.py",
     "proposers/layout.py",
     "proposers/preflight.py",
@@ -114,21 +130,16 @@ def build_context(
         check=True,
     )
     code = target / "autoresearch"
-    for item in _IMAGE_CODE:
-        source = repo / "autoresearch" / item
-        if source.is_dir():
-            shutil.copytree(
-                source,
-                code / item,
-                ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
-            )
-        else:
-            (code / item).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(source, code / item)
+    for item in IMAGE_MODULES:
+        (code / item).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(repo / "autoresearch" / item, code / item)
     meta = Store(data.store("train")).read_meta()
     if meta is None:
         raise RuntimeError(f"no train store at {data.store('train')}")
-    shutil.copyfile(Path(str(meta["config"])), target / "scb-check.toml")
+    excludes = load_config(Path(str(meta["config"])), Path.cwd()).exclude
+    (target / "scb-check.toml").write_text(
+        f"exclude = {json.dumps(list(excludes))}\n", encoding="utf-8"
+    )
     shutil.copyfile(DOCKERFILE, target / "Dockerfile")
     return target
 

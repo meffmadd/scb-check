@@ -13,6 +13,7 @@ shell, so the image's environment is what they see.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import threading
 import time
@@ -27,6 +28,11 @@ from autoresearch.proposers.layout import WORKDIR
 type LineSink = Callable[[str], None]
 
 _GRACE_SECONDS = 120
+
+
+def host_environment() -> dict[str, str]:
+    """The environment for host child processes: this process's own."""
+    return dict(os.environ)
 
 
 class SandboxError(RuntimeError):

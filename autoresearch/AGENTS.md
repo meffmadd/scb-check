@@ -18,6 +18,7 @@ Experiment tooling on the long-lived `autoresearch` branch. See
 - **The brief is approved text.** [`proposers/brief.md`](proposers/brief.md) is the experimenter's wording; never edit it. Every path and command it names must exist in a synced sandbox ([`proposers/layout.py`](proposers/layout.py) is the contract); change the implementation, not the brief.
 - **The token.** `CLAUDE_CODE_OAUTH_TOKEN` is read from the environment at run time and reaches a run only on standard input. Never put it in an argument, `--env`, a file, the image, the state or a message; redact it (`Redactor`) in everything that comes back. Tests use a fake value.
 - **No Claude session outside the experimenter's pilot.** Tests and checks replace the proposer; `check` runs `claude --version` only. Permission prompts are skipped only inside the sandbox.
+- **No Python source in the image.** Held-out clean projects include stdlib modules and `rich`; the Dockerfile ships bytecode only, leaves out `rich`, and copies only `image.IMAGE_MODULES` (preflight's import closure, tested). Never add corpus, split or role code or scb-check's README to the image. `check` hashes every readable file in a sandbox against the held-out digests.
 - **Uploads come from the allowlist in [`proposers/uploads.py`](proposers/uploads.py)** and pass `guard` before any upload. The guard lists the held-out stores' `contents/` folders; it opens no store.
 - **The increment never calls `final`**, and it replaces the saved state only through `SavedState.commit`, after every step succeeded.
 
