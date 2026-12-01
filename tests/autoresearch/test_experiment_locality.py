@@ -696,3 +696,20 @@ if True:
             9,
             0,
         ), locality.level
+
+
+def test_a_class_header_inside_a_block_gets_the_header_only(
+    store_of: Callable[..., Corpus], tmp_path: Path
+) -> None:
+    """The class name of a guarded class does not see the class body."""
+    code = """import sys
+
+if sys.version_info >= (3, 8):
+    class Big:
+        a = 1
+        b = 2
+        c = 3
+"""
+    result = _measure(store_of, tmp_path, BIG_CLASS_NAME, FUNCTION, app=code)
+
+    assert (result["matches"], result["survived"]) == (1, 0)

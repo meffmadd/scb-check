@@ -19,10 +19,11 @@ At level `file` the gate is not applied.
 (decorators included; a method is its own unit, not its class) and, outside
 them, pieces that hold no function: every statement in the module or in a
 class body (comments included), every class header (decorators to the
-colon) and every class without a method. A statement that holds a function
-(a module-level `if`, `try` or `with` around definitions) is no unit: its
-header lines (`if ...:`, `else:`, `except ...:`) are units, and so are the
-statements of its blocks. A unit's fragment is the file with every line
+colon, wherever the class sits) and every class without a method. A
+statement that holds a function (a module-level `if`, `try` or `with`
+around definitions) is no unit: its header lines (`if ...:`, `else:`,
+`except ...:`) are units, and so are the statements of its blocks; one
+that holds classes but no function is a unit, and its parts are too. A unit's fragment is the file with every line
 blanked except the unit's lines and the header lines of the classes around
 it, so line numbers stay the same. A match's unit is the outermost function
 holding it, else the smallest unit holding it. So no match can compare two
@@ -80,7 +81,7 @@ from autoresearch.scorer.store import write_json
 FUNCTION = "function"
 LINE = "line"
 # Bump when the fragments of a level change, so cached ones are not reused.
-FRAGMENT_FORMAT = 2
+FRAGMENT_FORMAT = 3
 _PARSER = Parser(Language(tree_sitter_python.language()))
 _FUNCTION = "function_definition"
 _CLASS = "class_definition"
@@ -267,7 +268,12 @@ class _Units:
                 continue
             if inner.type == _CLASS:
                 self.klass(node, inner, headers)
-            elif _holds_function(node):
+            elif _holds(node, _FUNCTION):
+                self.compound(node, headers)
+            elif _holds(node, _CLASS):
+                # A block of classes stays a unit, and the classes in it get
+                # their header units like any other class.
+                self.add("statement", _rows(node), headers)
                 self.compound(node, headers)
             else:
                 self.add("statement", _rows(node), headers)
@@ -278,14 +284,14 @@ class _Units:
         self.add(
             "header", (min(own), max(own)), headers, inner.start_point.row + 1
         )
-        if not _holds_function(inner):
+        if not _holds(inner, _FUNCTION):
             self.add("statement", _rows(node), headers)
         body = inner.child_by_field_name("body")
         if body is not None:
             self.visit(body.named_children, headers | own)
 
     def compound(self, node: Node, headers: frozenset[int]) -> None:
-        """A statement holding functions: its header lines and its blocks."""
+        """A statement holding definitions: its header lines and its blocks."""
         blocks = [child for child in node.children if child.type == "block"]
         first = node.start_point.row + 1
         last = blocks[0].start_point.row if blocks else first
@@ -423,12 +429,12 @@ def _outermost_functions(root: Node) -> Iterator[Node]:
             stack.extend(node.children)
 
 
-def _holds_function(node: Node) -> bool:
-    """Whether a function definition lies anywhere inside `node`."""
+def _holds(node: Node, kind: str) -> bool:
+    """Whether a node of `kind` lies anywhere inside `node`."""
     stack = list(node.children)
     while stack:
         child = stack.pop()
-        if child.type == _FUNCTION:
+        if child.type == kind:
             return True
         stack.extend(child.children)
     return False
