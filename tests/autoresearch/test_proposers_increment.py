@@ -1571,3 +1571,40 @@ def test_every_failure_exits_with_its_documented_status(
     assert world.evaluator.calls == 1
     assert "Traceback" not in capsys.readouterr().err
     assert SavedState(world.root / "state").current() is None
+
+
+@pytest.mark.parametrize(
+    ("level", "change", "message"),
+    [
+        ("line", ("max_match_lines = 1", "max_match_lines = 2"), "reword"),
+        (
+            "function",
+            ("all_failed_gates = true", "all_failed_gates = false"),
+            "every failed gate",
+        ),
+    ],
+)
+def test_settings_that_make_the_level_brief_untrue_are_refused(
+    tmp_path: Path, level: str, change: tuple[str, str], message: str
+) -> None:
+    """The brief of a level must describe the settings it is run with."""
+    settings = tmp_path / f"config.{level}.toml"
+    settings.write_text(
+        PRESETS[level].read_text("utf-8").replace(*change), "utf-8"
+    )
+
+    with pytest.raises(ValueError, match=message):
+        _record(settings)
+
+
+def test_level_file_with_every_failed_gate_is_refused(tmp_path: Path) -> None:
+    """brief.md tells proposers the first failed gate only."""
+    settings = tmp_path / "config.toml"
+    settings.write_text(
+        DEFAULT_CONFIG.read_text("utf-8")
+        + "\n[verdicts]\nall_failed_gates = true\n",
+        "utf-8",
+    )
+
+    with pytest.raises(ValueError, match="first failed gate"):
+        _record(settings)

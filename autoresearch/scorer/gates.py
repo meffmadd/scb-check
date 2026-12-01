@@ -174,6 +174,20 @@ def measure(  # noqa: PLR0913 - the gates' inputs
     }
 
 
+def failed_gates(measures: Mapping[str, Mapping[str, Any]]) -> list[str]:
+    """Every measured gate that failed, in gate order.
+
+    Every gate is measured whatever failed before it: novelty against the
+    native rules and the rules accepted so far, support and trend on the
+    series where the rule fires (a rule that flags nothing fails both).
+    """
+    return [
+        gate
+        for gate in SCORED_GATES
+        if gate in measures and not measures[gate]["pass"]
+    ]
+
+
 def verdict(measures: Mapping[str, Mapping[str, Any]]) -> str:
     """The first measured gate that failed, or `accepted`."""
     return next(

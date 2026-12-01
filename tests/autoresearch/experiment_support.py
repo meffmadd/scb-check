@@ -160,11 +160,14 @@ class Run:
 def write_settings(
     path: Path,
     locality: Mapping[str, object] | None = None,
+    *,
+    all_failed_gates: bool = False,
     **overrides: object,
 ) -> Settings:
     """The committed thresholds with fewer resamples, a lower series minimum and overrides.
 
     `locality` is the `[locality]` table; without it the level is `file`.
+    `all_failed_gates` writes the `[verdicts]` table of the presets.
     """
     values: dict[str, dict[str, object]] = {
         "candidate": {
@@ -188,6 +191,8 @@ def write_settings(
     for key, value in overrides.items():
         section, name = key.split("__")
         values[section][name] = value
+    if all_failed_gates:
+        values["verdicts"] = {"all_failed_gates": True}
     if locality is not None:
         values["locality"] = dict(locality)
     text = ""

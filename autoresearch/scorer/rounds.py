@@ -43,6 +43,7 @@ from autoresearch.scorer.binding import current_binding
 from autoresearch.scorer.binding import require_binding
 from autoresearch.scorer.gates import FORMAT
 from autoresearch.scorer.gates import OwnTrend
+from autoresearch.scorer.gates import failed_gates
 from autoresearch.scorer.gates import measure
 from autoresearch.scorer.gates import own_trend
 from autoresearch.scorer.gates import verdict
@@ -173,6 +174,8 @@ class _Round:
         }
         self.verdicts: dict[str, str] = {}
         self.locality: dict[str, dict[str, float | None]] = {}
+        # Every failed gate per rejected candidate, when proposers see them.
+        self.failed: dict[str, list[str]] = {}
         self.answered: list[str] = []
         self.records: list[dict[str, Any]] = []
 
@@ -181,11 +184,20 @@ class _Round:
     ) -> dict[str | None, list[Submission]]:
         """Answer rule contents in the ledger; group the rest by content."""
         recorded = self.state.ledger.answers()
+        listed = self.state.ledger.failed_gates()
         fresh: defaultdict[str | None, list[Submission]] = defaultdict(list)
         for submission in submissions:
             if submission.digest in recorded:
-                self.verdicts[submission.name] = recorded[submission.digest]
+                answer = recorded[submission.digest]
+                self.verdicts[submission.name] = answer
                 self.answered.append(submission.name)
+                if self.settings.all_failed_gates and answer not in {
+                    ACCEPTED,
+                    FORMAT,
+                }:
+                    self.failed[submission.name] = listed.get(
+                        str(submission.digest), [answer]
+                    )
             else:
                 fresh[submission.digest].append(submission)
         return fresh
@@ -298,11 +310,14 @@ class _Round:
                 locality=localities.get(str(group.representative.digest)),
             )
             outcome = verdict(measures)
+            failed = failed_gates(measures)
             if outcome == ACCEPTED:
                 covered = union_lines((covered, group.lines))
                 newly_accepted.append(group.representative)
             for member in group.members:
                 self.verdicts[member.name] = outcome
+                if self.settings.all_failed_gates and failed:
+                    self.failed[member.name] = failed
                 if own := localities.get(str(member.digest)):
                     self.locality[member.name] = {
                         "survival": own["survival"],
@@ -319,6 +334,11 @@ class _Round:
                     "order": order,
                     "gates": measures,
                     "verdict": outcome,
+                    **(
+                        {"failed_gates": failed}
+                        if self.settings.all_failed_gates
+                        else {}
+                    ),
                 }
             )
         return newly_accepted
@@ -340,12 +360,18 @@ class _Round:
             if self.settings.locality is not None
             else {}
         )
+        listed = (
+            {"failed_gates": {n: self.failed[n] for n in sorted(self.failed)}}
+            if self.settings.all_failed_gates
+            else {}
+        )
         self.records.append(
             {
                 **self.common,
                 "kind": "round",
                 "verdicts": ordered,
                 **shares,
+                **listed,
                 "answered_from_ledger": self.answered,
                 "evaluated_total": total,
                 "accepted_total": accepted_total,
@@ -356,9 +382,15 @@ class _Round:
         self.state.ledger.append(self.records)
         self.state.recover()
         verdict_file = self.state.verdict_file(self.number)
+        # What proposers are told: the first failed gate, or every failed
+        # gate in gate order when the settings say so; never a number.
+        told = {
+            name: ", ".join(self.failed[name]) if name in self.failed else value
+            for name, value in ordered.items()
+        }
         return {
             "round": self.number,
-            "verdicts": ordered,
+            "verdicts": told,
             "verdict_file": str(verdict_file),
             "answered_from_ledger": self.answered,
             "evaluated_this_round": len(evaluated),

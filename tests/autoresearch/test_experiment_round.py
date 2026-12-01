@@ -20,6 +20,7 @@ from autoresearch.scorer.ledger import Ledger
 from autoresearch.scorer.roles import ROLES
 from autoresearch.scorer.roles import DataLayout
 from autoresearch.scorer.rounds import run_round
+from autoresearch.scorer.settings import Settings
 from autoresearch.scorer.settings import settings_record
 from autoresearch.scorer.state import ExperimentState
 from autoresearch.scorer.state import StateBusyError
@@ -660,3 +661,61 @@ def test_level_file_writes_what_the_code_before_the_gate_wrote(
         "good": ACCEPTED,
     }
     assert set(settings_record(run.experiment.settings)) == _SETTINGS_767DC1E
+
+
+def _restricted(root: Path) -> Settings:
+    return write_settings(
+        root / "config.function.toml",
+        locality={
+            "level": "function",
+            "min_survival": 0.95,
+            "max_extra": 0.05,
+            "max_match_lines": 1,
+        },
+        all_failed_gates=True,
+    )
+
+
+def test_with_all_failed_gates_a_proposer_learns_every_failed_gate(
+    run: Run, tmp_path: Path
+) -> None:
+    """The verdict lists every failed gate in gate order; the ledger keeps the first."""
+    settings = _restricted(tmp_path)
+    run.add("both", "auto-both")
+    run.add("good", "auto-good")
+
+    result = run.round(settings)
+
+    assert result["verdicts"] == {
+        "both": "novelty, trend",
+        "good": ACCEPTED,
+    }
+    assert re.search(r"\d", json.dumps(result["verdicts"])) is None
+    (record,) = [
+        r for r in run.records("evaluation") if r["candidates"] == ["both"]
+    ]
+    assert record["verdict"] == "novelty"
+    assert record["failed_gates"] == ["novelty", "trend"]
+    entries = json.loads(Path(result["verdict_file"]).read_text("utf-8"))
+    both = next(entry for entry in entries if entry["candidate"] == "both")
+    assert (both["verdict"], both["failed_gates"]) == (
+        "novelty",
+        ["novelty", "trend"],
+    )
+
+
+def test_a_resubmission_learns_every_failed_gate_too(
+    run: Run, tmp_path: Path
+) -> None:
+    """A rule answered from the ledger gets the same list."""
+    settings = _restricted(tmp_path)
+    run.add("both", "auto-both")
+    run.round(settings)
+    shutil.rmtree(run.candidates)
+    run.add("again", "auto-both")
+    run.add("broken", "auto-rare", positives=0)
+
+    result = run.round(settings)
+
+    assert result["verdicts"] == {"again": "novelty, trend", "broken": "format"}
+    assert result["answered_from_ledger"] == ["again"]

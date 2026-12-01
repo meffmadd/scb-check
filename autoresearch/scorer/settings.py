@@ -5,9 +5,10 @@ required, so the file is a complete record of a run's settings. Its SHA-256
 is written to every ledger record.
 
 The optional `[locality]` table sets the locality gate (#42). A file without
-it runs at level `file`: the gate is not applied. The presets
-`config.function.toml` and `config.line.toml` are `config.toml` plus the
-table.
+it runs at level `file`: the gate is not applied. The optional `[verdicts]`
+table's `all_failed_gates` tells proposers every failed gate instead of the
+first. The presets `config.function.toml` and `config.line.toml` are
+`config.toml` plus both tables.
 """
 
 from __future__ import annotations
@@ -58,6 +59,7 @@ class Settings:
     final_clean_ratio: float
     locality: Locality | None
     sha256: str
+    all_failed_gates: bool = False
 
     @property
     def level(self) -> str:
@@ -99,7 +101,9 @@ def load_settings(path: Path = DEFAULT_CONFIG) -> Settings:
     """Read every threshold from `path`; unknown or missing keys are errors."""
     raw = path.read_bytes()
     data = tomllib.loads(raw.decode("utf-8"))
-    if unknown := sorted(set(data) - _SECTIONS.keys() - {"locality"}):
+    if unknown := sorted(
+        set(data) - _SECTIONS.keys() - {"locality", "verdicts"}
+    ):
         raise ValueError(f"{path}: unknown sections {unknown!r}")
     values: dict[str, int | float | str] = {}
     for section, keys in _SECTIONS.items():
@@ -113,9 +117,34 @@ def load_settings(path: Path = DEFAULT_CONFIG) -> Settings:
         for key, (name, kind) in keys.items():
             values[name] = _value(path, section, key, table.get(key), kind)
     values["sha256"] = hashlib.sha256(raw).hexdigest()
-    settings = Settings(**values, locality=_locality(path, data))  # ty: ignore[invalid-argument-type]
+    locality = _locality(path, data)
+    all_failed = _all_failed_gates(path, data)
+    settings = Settings(
+        **values,  # ty: ignore[invalid-argument-type]
+        locality=locality,
+        all_failed_gates=all_failed,
+    )
     _check(path, settings)
     return settings
+
+
+def _all_failed_gates(path: Path, data: dict[str, Any]) -> bool:
+    """`[verdicts] all_failed_gates`: tell proposers every failed gate.
+
+    Off when the table is absent, so `config.toml` keeps its bytes and a
+    proposer at level `file` is told the first failed gate only.
+    """
+    table = data.get("verdicts", {})
+    if not isinstance(table, dict):
+        raise ValueError(f"{path}: [verdicts] must be a table")  # noqa: TRY004 - a malformed file
+    if unknown := sorted(set(table) - {"all_failed_gates"}):
+        raise ValueError(f"{path}: unknown keys in [verdicts]: {unknown!r}")
+    value = table.get("all_failed_gates", False)
+    if not isinstance(value, bool):
+        raise ValueError(  # noqa: TRY004 - a malformed file
+            f"{path}: [verdicts] all_failed_gates must be true or false"
+        )
+    return value
 
 
 def _locality(path: Path, data: dict[str, Any]) -> Locality | None:
@@ -190,8 +219,10 @@ def settings_record(settings: Settings) -> dict[str, object]:
     record: dict[str, object] = {
         field.name: getattr(settings, field.name)
         for field in fields(settings)
-        if field.name != "locality"
+        if field.name not in {"locality", "all_failed_gates"}
     }
     if settings.locality is not None:
         record["locality"] = asdict(settings.locality)
+    if settings.all_failed_gates:
+        record["all_failed_gates"] = True
     return record

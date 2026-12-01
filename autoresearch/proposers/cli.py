@@ -40,7 +40,6 @@ from autoresearch.proposers.image import build_context
 from autoresearch.proposers.image import build_image
 from autoresearch.proposers.image import docs_dir
 from autoresearch.proposers.image import fetch_docs
-from autoresearch.proposers.increment import BRIEFS
 from autoresearch.proposers.increment import DEFAULT_STATE
 from autoresearch.proposers.increment import EXIT_CAP
 from autoresearch.proposers.increment import EXIT_INTERRUPTED
@@ -54,6 +53,7 @@ from autoresearch.proposers.increment import Increment
 from autoresearch.proposers.increment import LimitReachedError
 from autoresearch.proposers.increment import RoundOutcome
 from autoresearch.proposers.increment import SavedState
+from autoresearch.proposers.increment import brief_for
 from autoresearch.proposers.increment import prepare_command
 from autoresearch.proposers.increment import run_increment
 from autoresearch.proposers.sandbox import TOKEN_ENV
@@ -254,7 +254,7 @@ def _increment_factory(  # noqa: PLR0913 - the inputs of an increment
     sources = visible_sources(data, docs)
     forbidden = held_out_digests(data)
     record = run_record(settings, scorer, splits, backend.image_id())
-    brief = BRIEFS[scorer.level].read_text("utf-8")
+    brief = brief_for(scorer).read_text("utf-8")
     prepare = prepare_command(scorer.level, settings_path.read_text("utf-8"))
 
     def evaluate(candidates: Path, evaluation: Path) -> RoundOutcome:
@@ -304,7 +304,7 @@ def run_record(
         "split_sha256": hashlib.sha256(splits.read_bytes()).hexdigest(),
         **level,
         "brief_sha256": hashlib.sha256(
-            BRIEFS[scorer.level].read_bytes()
+            brief_for(scorer).read_bytes()
         ).hexdigest(),
         "evaluation_ledger": "evaluation/ledger.jsonl",
     }

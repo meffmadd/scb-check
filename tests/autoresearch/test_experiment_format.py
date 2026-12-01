@@ -251,16 +251,33 @@ def test_the_presets_are_config_toml_plus_a_locality_table() -> None:
         text = path.read_text("utf-8")
         assert text.startswith(base)
         assert tomllib.loads(text.removeprefix(base)) == {
+            "verdicts": {"all_failed_gates": True},
             "locality": {
                 "level": level,
                 "min_survival": 0.95,
                 "max_extra": 0.05,
                 "max_match_lines": 1,
-            }
+            },
         }
         settings = load_settings(path)
         assert settings.level == level
         assert settings.locality is not None
+        assert settings.all_failed_gates is True
+    assert load_settings(DEFAULT_CONFIG).all_failed_gates is False
+
+
+def test_all_failed_gates_must_be_true_or_false(tmp_path: Path) -> None:
+    """The `[verdicts]` switch takes a boolean and nothing else."""
+    text = PRESETS["function"].read_text("utf-8")
+    path = tmp_path / "config.toml"
+    path.write_text(
+        text.replace("all_failed_gates = true", "all_failed_gates = 1")
+    )
+
+    with pytest.raises(
+        ValueError, match="all_failed_gates must be true or false"
+    ):
+        load_settings(path)
 
 
 @pytest.mark.parametrize(

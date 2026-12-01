@@ -71,6 +71,7 @@ from autoresearch.proposers.uploads import guard
 from autoresearch.proposers.uploads import stage
 from autoresearch.scorer.gates import FORMAT
 from autoresearch.scorer.ledger import Ledger
+from autoresearch.scorer.settings import Settings
 from autoresearch.scorer.state import ExperimentState
 from autoresearch.scorer.store import write_bytes
 from autoresearch.scorer.store import write_json
@@ -134,6 +135,38 @@ _WEB_BLOCKS = frozenset(
     {"server_tool_use", "web_search_tool_result", "web_fetch_tool_result"}
 )
 PREPARE = ("preflight", "--prepare")
+
+
+def brief_for(scorer: Settings) -> Path:
+    """The brief of the settings' level; refuses settings it would misstate.
+
+    `brief.md` tells proposers the first failed gate, the level briefs every
+    failed gate; `brief.line.md` says that each match covers one line.
+    """
+    level = scorer.level
+    if level == "file" and scorer.all_failed_gates:
+        raise ValueError(
+            "brief.md tells proposers the first failed gate only; level "
+            "file runs without [verdicts] all_failed_gates"
+        )
+    if level != "file" and not scorer.all_failed_gates:
+        raise ValueError(
+            f"brief.{level}.md tells proposers every failed gate; set "
+            "[verdicts] all_failed_gates = true"
+        )
+    if (
+        scorer.locality is not None
+        and level == "line"
+        and scorer.locality.max_match_lines != 1
+    ):
+        raise ValueError(
+            "brief.line.md says each match covers one line; reword it "
+            "before running with max_match_lines = "
+            f"{scorer.locality.max_match_lines}"
+        )
+    return BRIEFS[level]
+
+
 # Only run records of levels `function` and `line` hold the level; a record
 # without it (all records before the locality gate) is level `file`.
 LEVEL_KEY = "locality_level"

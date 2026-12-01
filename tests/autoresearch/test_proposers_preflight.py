@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import re
 from collections.abc import Callable
 from pathlib import Path
@@ -197,36 +196,75 @@ def test_preflight_refuses_settings_that_do_not_load(
     assert not (tmp_path / "cache" / "settings.toml").exists()
 
 
+# The level briefs' text, as the issue gives it: level `function` approved
+# by the experimenter on 2026-12-01, level `line` not yet approved. A change
+# of wording changes the brief file and this table together.
+_LOOKING_END = "and is rare in well-reviewed code."
+_TOLD = (
+    "You are told `accepted` or the name of the first gate that failed, "
+    "and nothing else."
+)
+_PREFLIGHT_END = "and the flagged share at each checkpoint."
+_CONSEQUENCE_ANCHOR = " Two series of six checkpoints"
+_PASSAGES = {
+    "function": (
+        "The rules will be used to judge a single edit to a file, so a rule "
+        "must be decidable from one function alone: it may not depend on "
+        "other functions, on where the code sits in the module, or on how "
+        "large the file is.",
+        "`locality`: its matches are still found, and no new ones appear, "
+        "when each function is scanned on its own with the rest of the file "
+        "blanked out.",
+        "A rule that compares a function with another one, or that looks at "
+        "the position in the module, will fail `locality`.",
+        "and whether its matches are still found when the function is "
+        "scanned on its own.",
+    ),
+    "line": (
+        "The rules will be used to judge a single edited line, so a rule must "
+        "be decidable from the line it flags: it may not depend on the lines "
+        "around it, on other functions, or on the size of the file.",
+        "`locality`: each match covers one line and is still found when that "
+        "line is scanned on its own.",
+        "A rule that needs the statement before or after, the enclosing "
+        "function, or another function will fail `locality`.",
+        "and whether each match is still found when its line is scanned on "
+        "its own.",
+    ),
+}
+
+
 @pytest.mark.parametrize("level", ["function", "line"])
-def test_a_level_brief_is_the_brief_plus_its_three_passages(level: str) -> None:
-    """Outside its three passages a level's brief is `brief.md` word for word.
+def test_a_level_brief_is_the_brief_with_its_passages(level: str) -> None:
+    """A level's brief is `brief.md` with exactly the issue's passages.
 
-    One sentence is added to "What we are looking for" and one to
-    "Consequences worth thinking about"; `locality` becomes gate 2 and the
-    later gates move down by one.
+    A sentence ends "What we are looking for"; `locality` is gate 2 and the
+    later gates move down; a sentence joins the consequences; proposers are
+    told every failed gate; preflight's list gains the locality check.
     """
-    base = BRIEF.read_text("utf-8").splitlines()
-    brief = BRIEFS[level].read_text("utf-8").splitlines()
-    gate = next(
-        i for i, line in enumerate(brief) if line.startswith("2. `locality`:")
-    )
-    rest = brief[:gate] + brief[gate + 1 :]
+    looking, gate, consequence, preflight = _PASSAGES[level]
+    expected = BRIEF.read_text("utf-8")
+    for old, new in (
+        (_LOOKING_END, f"{_LOOKING_END} {looking}"),
+        ("5. `trend`", "6. `trend`"),
+        ("4. `support`", "5. `support`"),
+        ("3. `clean-ratio`", "4. `clean-ratio`"),
+        ("2. `novelty`", f"2. {gate}\n3. `novelty`"),
+        (_CONSEQUENCE_ANCHOR, f" {consequence}{_CONSEQUENCE_ANCHOR}"),
+        (
+            _TOLD,
+            "You are told `accepted` or the names of all gates that failed, "
+            "and nothing else.",
+        ),
+        (
+            _PREFLIGHT_END,
+            "the flagged share at each checkpoint, " + preflight,
+        ),
+    ):
+        assert expected.count(old) == 1, old
+        expected = expected.replace(old, new)
 
-    assert len(rest) == len(base)
-    grown = []
-    for old, new in zip(base, rest, strict=True):
-        renumbered = re.sub(r"^([3-6])\. ", lambda m: f"{int(m[1]) - 1}. ", new)
-        if renumbered == old:
-            continue
-        prefix = len(os.path.commonprefix([old, new]))
-        suffix = len(os.path.commonprefix([old[::-1], new[::-1]]))
-        assert prefix + suffix >= len(old), old
-        grown.append(old.split(".", 1)[0])
-    assert grown == [
-        "**What we are looking for",
-        "Consequences worth thinking about: a rule tied to this one problem's domain will fail `support`",
-    ]
-    assert "`locality`" in brief[gate]
+    assert BRIEFS[level].read_text("utf-8") == expected
 
 
 def _brief_paths(brief: Path = BRIEF) -> list[str]:

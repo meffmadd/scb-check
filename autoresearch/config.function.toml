@@ -31,6 +31,11 @@ confidence = 0.9
 reported_confidence = 0.95
 clean_ratio = 2.0
 
+# Proposers are told every gate a rejected candidate failed (#42), not only
+# the first; the ledger's verdict stays the first failed gate.
+[verdicts]
+all_failed_gates = true
+
 # The locality gate (#42) at level `function`: this file is config.toml plus
 # this table, and a state started with it continues with it only. See
 # "The locality gate" in README.md.

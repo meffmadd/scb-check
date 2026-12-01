@@ -12,7 +12,7 @@ You are one of three independent researchers looking for new static-analysis rul
 - `notes.md`: your own notes from earlier sessions. Nobody else reads them. You start each session without memory, so read this first and update it before you finish: what you tried, what you learned from verdicts, what to try next.
 - `work/`: scratch space that is kept between sessions.
 
-**How rules are judged.** Your rules are evaluated on other problems and other clean projects that you cannot see. A rule is accepted only if it passes all of these, in order. You are told `accepted` or the name of the first gate that failed, and nothing else.
+**How rules are judged.** Your rules are evaluated on other problems and other clean projects that you cannot see. A rule is accepted only if it passes all of these, in order. You are told `accepted` or the names of all gates that failed, and nothing else.
 1. `format`: the candidate follows the format below and its examples behave as declared.
 2. `locality`: each match covers one line and is still found when that line is scanned on its own.
 3. `novelty`: at least half of the lines it flags are flagged neither by the existing rules nor by rules already accepted.
@@ -27,6 +27,6 @@ Consequences worth thinking about: a rule tied to this one problem's domain will
 - `positive/`: at least two Python files that the rule matches.
 - `negative/`: at least two Python files that it does not match, ideally near misses.
 
-Run `preflight outbox/<n>` before you finish. It checks the format and shows how the rule behaves on the code you can see: how much of what it flags is already covered, its rate in the training code against `clean/nox/`, and the flagged share at each checkpoint.
+Run `preflight outbox/<n>` before you finish. It checks the format and shows how the rule behaves on the code you can see: how much of what it flags is already covered, its rate in the training code against `clean/nox/`, the flagged share at each checkpoint, and whether each match is still found when its line is scanned on its own.
 
 **Working well.** Compare consecutive checkpoints to see what the agents added and how the code got worse. Prefer one clear pattern per rule over a clever combination. A changed version of a rejected rule counts as a new submission, so change it for a reason. Submitting fewer than five strong candidates is better than five weak ones. Finish by updating `notes.md`.

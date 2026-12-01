@@ -146,6 +146,7 @@ class ExperimentState:
                 path = self.verdict_file(record["round"])
                 if not path.is_file():
                     shares = record.get("locality", {})
+                    listed = record.get("failed_gates", {})
                     write_json(
                         path,
                         [
@@ -153,6 +154,11 @@ class ExperimentState:
                                 "candidate": name,
                                 "verdict": value,
                                 **shares.get(name, {}),
+                                **(
+                                    {"failed_gates": listed[name]}
+                                    if name in listed
+                                    else {}
+                                ),
                             }
                             for name, value in record["verdicts"].items()
                         ],

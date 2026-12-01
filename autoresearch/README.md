@@ -254,10 +254,11 @@ the final stops before scoring instead of letting every rule pass
 The round writes:
 
 - `state/verdicts/round-NNNN.json`: each candidate's name and `accepted` or
-  the gate name; at levels `function` and `line` also, for each candidate
-  evaluated in this round, its locality `survival` and `extra` shares. The
-  file is for the experimenter: proposers see verdicts only, through
-  `verdicts.jsonl`, which carries no numbers;
+  the first failed gate; at levels `function` and `line` also, for each
+  candidate evaluated in this round, its locality `survival` and `extra`
+  shares and, for a rejected one, `failed_gates`. The file is for the
+  experimenter: proposers see verdicts only, through `verdicts.jsonl`,
+  which carries no numbers;
 - `state/rules/<rule id>/`: accepted rules with their fixtures;
 - `state/ledger.jsonl` (never shown to proposers): one `format` record per
   rejected folder (with `final`), one `evaluation` record per evaluated group with every
@@ -388,14 +389,34 @@ uv run python -m autoresearch.proposers increment --settings autoresearch/config
   to run and names both levels. A run record written before the gate has
   no level and counts as level `file`, so a state started with
   `config.toml` continues with it.
+- **Every failed gate.** With `[verdicts] all_failed_gates = true` (set in
+  both presets, absent from `config.toml`), a proposer is told `accepted`
+  or the names of every gate a candidate failed, in gate order and without
+  numbers (`novelty, trend`), in `verdicts.jsonl` and in `run_round`'s
+  returned verdicts. Every gate is measured whatever failed before it, as
+  before: novelty against the native rules and the rules accepted so far,
+  support and trend on the series where the rule fires (a rule that flags
+  nothing fails both; locality and novelty pass it vacuously). A `format`
+  rejection is still just `format`. The ledger's `verdict` stays the first
+  failed gate, so counters and tools are unchanged; evaluations and rounds
+  add `failed_gates`. A resubmitted rule is told the recorded list. At
+  level `file` nothing changes.
 - Proposers get the brief of the level: [`brief.md`](proposers/brief.md) at
   level `file`, [`brief.function.md`](proposers/brief.function.md) and
   [`brief.line.md`](proposers/brief.line.md) otherwise. Each is `brief.md`
-  plus three passages (a sentence in "What we are looking for", `locality`
-  as gate 2, a sentence in "Consequences worth thinking about"); a test
-  keeps the rest word for word. Their wording is the experimenter's and not
-  yet approved: a change is an edit of that one file, before the level's
-  first increment (the run record holds the brief's digest).
+  with five changes: a sentence ending "What we are looking for",
+  `locality` as gate 2, a sentence in "Consequences worth thinking about",
+  "You are told `accepted` or the names of all gates that failed", and the
+  locality check added to preflight's list. A test pins the passages and
+  keeps the rest word for word. The level `function` wording was approved
+  by the experimenter on 2026-12-01; **the level `line` wording still needs
+  the experimenter's approval before a line run.** A change of wording is
+  an edit of the brief file (and of the test's passage table), before the
+  level's first increment (the run record holds the brief's digest).
+  `increment` refuses settings a brief would misstate: a level brief
+  without `all_failed_gates`, `brief.md` with it, and `brief.line.md`
+  ("each match covers one line") with `max_match_lines` other than 1,
+  which needs the line brief reworded first.
 - `preflight` shows the gate's counts on `train/mvvault/` and `clean/nox/`
   with the experiment's level and thresholds. The settings reach it as
   text in the preparation command of every sync (`preflight --prepare
