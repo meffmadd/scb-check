@@ -335,7 +335,8 @@ fragments, and matches are compared by rule id, first line and last line:
   would keep every match in any fragment.
 
 A rule without any whole-file match passes `locality` (it fails `support`).
-The gate comes right after `format`; its values go to the ledger, and the
+The gate comes right after `format`; its values go to the ledger (for
+rule contents merged into one group, its representative's), and the
 round's verdict file shows each candidate's survival and extra shares.
 
 | Level | Fragment of a match | Scanned for the extra share |
