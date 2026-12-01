@@ -1162,3 +1162,36 @@ def test_functions_inside_one_outer_function_are_compared_unseen(
         result["extra"],
         result["pass"],
     ) == (1, 1, 0, True)
+
+
+@pytest.mark.parametrize(
+    ("rule", "code"),
+    [
+        (
+            PLAIN,
+            'def f(x):\n    q = run("""\n    abc\n    """, x == None)\n'
+            "    return q\n",
+        ),
+        (
+            PLAIN,
+            'def f(x):\n    s = f"""\n    {x == None}\n    """\n    return s\n',
+        ),
+        (CALL_PRINT, 'def f(x):\n    """doc\n    """; print(x)\n'),
+    ],
+    ids=[
+        "code-after-the-closing-quotes",
+        "f-string-interpolation",
+        "after-a-docstring",
+    ],
+)
+def test_code_on_a_line_of_a_multi_line_string_has_no_window(
+    store_of: Callable[..., Corpus], tmp_path: Path, rule: str, code: str
+) -> None:
+    """A known limit at level line: such a match is lost, and adds nothing.
+
+    The line belongs to the string, so it has no window of its own.
+    """
+    result = _measure(store_of, tmp_path, rule, LINE, app=code)
+
+    assert (result["matches"], result["survived"], result["extra"]) == (1, 0, 0)
+    assert _measure(store_of, tmp_path, rule, FUNCTION, app=code)["pass"]
