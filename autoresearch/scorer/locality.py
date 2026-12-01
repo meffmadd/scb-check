@@ -1,0 +1,437 @@
+"""The locality gate (#42): cut each match out of its file, scan it alone, require it back.
+
+A rule is local when its matches can be decided from a small piece of the
+file. The gate checks that by behaviour, not by banning ast-grep keywords.
+For every content of a store, it scans the whole file (the whole-file
+matches), then scans the content's fragments, each on its own, and compares
+matches by rule id, first line and last line:
+
+- *survival*: whole-file matches found again in their own fragment, divided
+  by whole-file matches;
+- *extra*: matches the fragments have and the whole-file scan has not,
+  divided by whole-file matches.
+
+It passes when survival is at least `min_survival` and extra at most
+`max_extra`. A rule without any whole-file match passes (it fails `support`).
+At level `file` the gate is not applied.
+
+**Level `function`.** A file's units are its outermost functions
+(decorators included; a method is its own unit, not its class), every other
+statement directly in the module or in a class body (comments included),
+every class header (decorators to the colon) and every whole class. A
+unit's fragment is the file with every line blanked except the unit's lines
+and the header lines of the classes around it, so line numbers stay the
+same. A match's unit is the outermost function holding it; outside any
+function, the statement or class header holding it; a match that covers a
+whole class gets the class. A match on a class header therefore never sees
+the class body, and a match spanning several statements of the module or of
+a class body (the whole module, a class body) has no unit and does not
+survive. Every unit of every file is scanned for the extra share.
+
+A content whose syntax tree has an error has no units: none of its matches
+survives and it adds no fragment, so a rule cannot pass by matching mostly
+in files that do not parse. The tree is tree-sitter-python's, parsed as
+scb-check parses a file; scb-check leaves files with an error out of its
+analysis, so stores built by `build` hold no such content.
+
+**Level `line`.** A fragment is a window of the file's lines (at most
+`max_match_lines`, starting and ending on a non-blank line) with their
+common indentation removed, so that an indented statement parses; fragment
+lines map back to file lines. A match's fragment is its own lines; a match
+longer than `max_match_lines` does not survive. Every window of every file
+is scanned for the extra share. Out of context, a lone `elif`, `else` or
+`except` clause, or a line from the middle of a multi-line expression,
+parses into error nodes: rules that match the clause itself do not survive,
+while patterns inside the line (a comparison in an `elif` condition) still
+match.
+
+Fragments depend only on the content, so they are written once per store,
+under `locality/`, named by the SHA-256 of their bytes, and shared by every
+rule; identical fragments are scanned once per rule.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import textwrap
+from collections.abc import Iterator
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import tree_sitter_python
+from tree_sitter import Language
+from tree_sitter import Node
+from tree_sitter import Parser
+
+from autoresearch.scorer.astgrep import AstGrepUnavailableError
+from autoresearch.scorer.astgrep import require_ast_grep
+from autoresearch.scorer.astgrep import scan
+from autoresearch.scorer.settings import Locality
+from autoresearch.scorer.store import Corpus
+from autoresearch.scorer.store import write_bytes
+from autoresearch.scorer.store import write_json
+
+FUNCTION = "function"
+LINE = "line"
+# Bump when the fragments of a level change, so cached ones are not reused.
+FRAGMENT_FORMAT = 1
+_PARSER = Parser(Language(tree_sitter_python.language()))
+_FUNCTION = "function_definition"
+_CLASS = "class_definition"
+_DECORATED = "decorated_definition"
+
+type Match = tuple[str, int, int]
+"""Rule id, first line and last line (1-based) of one match."""
+
+
+@dataclass(frozen=True, slots=True)
+class Unit:
+    """One fragment of a content and the file lines it stands for.
+
+    `kind` is `function`, `statement`, `header`, `class` or `window`.
+    `first` and `last` bound the unit's own lines; `anchor` is the line of
+    the `class` keyword of a class unit (else `first`); a fragment line plus
+    `offset` is the file line; `fragment` names the fragment's bytes.
+    """
+
+    kind: str
+    first: int
+    last: int
+    anchor: int
+    offset: int
+    fragment: str
+
+
+@dataclass(frozen=True, slots=True)
+class FileUnits:
+    """The units of one content, and whether its syntax tree had no error."""
+
+    parsed: bool
+    units: tuple[Unit, ...]
+
+
+def measure_locality(
+    corpus: Corpus, rule_file: Path, locality: Locality
+) -> dict[str, Any]:
+    """The `locality` gate's values and outcome for one rule on `corpus`.
+
+    A rule that makes ast-grep fail on its fragments (while ast-grep itself
+    works) fails the gate; a broken ast-grep raises.
+    """
+    corpus.require_candidate_scans()
+    text = rule_file.read_text("utf-8")
+    ids = sorted(corpus.contents)
+    units = {cid: content_units(corpus, cid, locality) for cid in ids}
+    try:
+        whole = _whole_matches(corpus, text, ids)
+        found = _fragment_matches(
+            corpus, _cache_dir(corpus, locality), text, units
+        )
+    except AstGrepUnavailableError:
+        require_ast_grep(corpus.store.canary_dir)
+        return {
+            **_values(locality, total=0, survived=0, extra=0),
+            "error": "ast-grep failed on the rule's fragments",
+            "pass": False,
+        }
+    total = sum(len(matches) for matches in whole.values())
+    survived = sum(
+        1
+        for cid, matches in whole.items()
+        for match in matches
+        if (index := locate(units[cid], match, locality)) is not None
+        and match in found[cid][index]
+    )
+    extra = sum(
+        len(frozenset().union(*found[cid]) - whole.get(cid, frozenset()))
+        for cid in ids
+    )
+    values = _values(locality, total=total, survived=survived, extra=extra)
+    unparsed = sum(1 for cid in ids if not units[cid].parsed)
+    if locality.level == FUNCTION:
+        values["unparsed_contents"] = unparsed
+        values["unparsed_matches"] = sum(
+            len(whole.get(cid, ())) for cid in ids if not units[cid].parsed
+        )
+    values["pass"] = total == 0 or (
+        survived >= locality.min_survival * total
+        and extra <= locality.max_extra * total
+    )
+    return values
+
+
+def _values(
+    locality: Locality, *, total: int, survived: int, extra: int
+) -> dict[str, Any]:
+    return {
+        "level": locality.level,
+        "matches": total,
+        "survived": survived,
+        "extra": extra,
+        "survival": survived / total if total else None,
+        "extra_share": extra / total if total else None,
+        "min_survival": locality.min_survival,
+        "max_extra": locality.max_extra,
+        "max_match_lines": locality.max_match_lines,
+    }
+
+
+def locate(units: FileUnits, match: Match, locality: Locality) -> int | None:
+    """Index of the unit whose fragment must hold `match`, or `None`."""
+    _, first, last = match
+    if locality.level == LINE:
+        if last - first + 1 > locality.max_match_lines:
+            return None
+        return next(
+            (
+                index
+                for index, unit in enumerate(units.units)
+                if (unit.first, unit.last) == (first, last)
+            ),
+            None,
+        )
+    found = [
+        (index, unit)
+        for index, unit in enumerate(units.units)
+        if unit.first <= first and last <= unit.last
+    ]
+    for kinds in (("function",), ("statement", "header")):
+        if inner := [(i, u) for i, u in found if u.kind in kinds]:
+            return min(inner, key=lambda item: item[1].last - item[1].first)[0]
+    return next(
+        (
+            index
+            for index, unit in found
+            if unit.kind == "class"
+            and first <= unit.anchor
+            and last == unit.last
+        ),
+        None,
+    )
+
+
+def function_units(data: bytes) -> tuple[FileUnits, dict[str, bytes]]:
+    """The units of one content at level `function`, and their fragments."""
+    # Parsed as scb-check parses it (UTF-8, invalid bytes replaced), so a
+    # stored content always parses; line breaks are never replaced.
+    text = data.decode("utf-8", "replace").encode("utf-8")
+    root = _PARSER.parse(text).root_node
+    if root.has_error:
+        return FileUnits(parsed=False, units=()), {}
+    lines = data.split(b"\n")
+    units: list[Unit] = []
+    fragments: dict[str, bytes] = {}
+
+    def add(
+        kind: str,
+        rows: tuple[int, int],
+        headers: frozenset[int],
+        anchor: int = 0,
+    ) -> None:
+        first, last = rows
+        keep = headers | frozenset(range(first, last + 1))
+        fragment = b"\n".join(
+            line if number in keep else b""
+            for number, line in enumerate(lines[:last], start=1)
+        )
+        digest = _digest(fragment)
+        fragments[digest] = fragment
+        units.append(Unit(kind, first, last, anchor or first, 0, digest))
+
+    for function in _outermost_functions(root):
+        wrapper = _wrapper(function)
+        add("function", _rows(wrapper), _enclosing_headers(wrapper))
+
+    def visit(children: list[Node], headers: frozenset[int]) -> None:
+        for node in children:
+            inner = _definition(node)
+            if inner.type == _FUNCTION:
+                continue
+            if inner.type == _CLASS:
+                own = _header_rows(node, inner)
+                add("header", (min(own), max(own)), headers)
+                add("class", _rows(node), headers, inner.start_point.row + 1)
+                body = inner.child_by_field_name("body")
+                if body is not None:
+                    visit(body.named_children, headers | own)
+            else:
+                add("statement", _rows(node), headers)
+
+    visit(root.named_children, frozenset())
+    units.sort(key=lambda unit: (unit.first, unit.last, unit.kind))
+    return FileUnits(parsed=True, units=tuple(units)), fragments
+
+
+def line_units(
+    data: bytes, max_match_lines: int
+) -> tuple[FileUnits, dict[str, bytes]]:
+    """The windows of one content at level `line`, and their fragments."""
+    lines = data.split(b"\n")
+    filled = [number for number, line in enumerate(lines, 1) if line.strip()]
+    nonblank = frozenset(filled)
+    units = []
+    fragments: dict[str, bytes] = {}
+    for first in filled:
+        for last in range(first, first + max_match_lines):
+            if last not in nonblank:
+                continue
+            fragment = _dedent(lines[first - 1 : last])
+            digest = _digest(fragment)
+            fragments[digest] = fragment
+            units.append(Unit("window", first, last, first, first - 1, digest))
+    return FileUnits(parsed=True, units=tuple(units)), fragments
+
+
+def content_units(corpus: Corpus, cid: str, locality: Locality) -> FileUnits:
+    """The units of one stored content, written to the store's cache once."""
+    cache = _cache_dir(corpus, locality)
+    index = cache / "index" / f"{cid}.json"
+    if index.is_file():
+        data = json.loads(index.read_text("utf-8"))
+        cached = FileUnits(
+            parsed=data["parsed"],
+            units=tuple(Unit(*row) for row in data["units"]),
+        )
+        # ast-grep skips a missing file silently, which would read as a
+        # fragment without matches: rebuild instead.
+        if all(
+            _fragment_path(cache, unit.fragment).is_file()
+            for unit in cached.units
+        ):
+            return cached
+    source = corpus.store.content_path(cid).read_bytes()
+    if locality.level == LINE:
+        units, fragments = line_units(source, locality.max_match_lines)
+    else:
+        units, fragments = function_units(source)
+    for digest, fragment in fragments.items():
+        path = _fragment_path(cache, digest)
+        if not path.is_file():
+            write_bytes(path, fragment)
+    write_json(
+        index,
+        {
+            "parsed": units.parsed,
+            "units": [
+                [u.kind, u.first, u.last, u.anchor, u.offset, u.fragment]
+                for u in units.units
+            ],
+        },
+    )
+    return units
+
+
+def _cache_dir(corpus: Corpus, locality: Locality) -> Path:
+    key = (
+        f"line-{locality.max_match_lines}"
+        if locality.level == LINE
+        else FUNCTION
+    )
+    return corpus.store.root / "locality" / f"v{FRAGMENT_FORMAT}-{key}"
+
+
+def _fragment_path(cache: Path, digest: str) -> Path:
+    """Where a fragment lives: sharded by the first two hex digits."""
+    return cache / "fragments" / digest[:2] / f"{digest}.py"
+
+
+def _whole_matches(
+    corpus: Corpus, text: str, ids: list[str]
+) -> dict[str, frozenset[Match]]:
+    """Matches of the rule on every whole content, by content id."""
+    paths = tuple(corpus.store.content_path(cid) for cid in ids)
+    found: dict[str, set[Match]] = {}
+    for hit in scan(text, paths, corpus.store.canary_dir):
+        found.setdefault(hit.file.name, set()).add(
+            (hit.rule_id, hit.line, hit.end_line)
+        )
+    return {cid: frozenset(matches) for cid, matches in found.items()}
+
+
+def _fragment_matches(
+    corpus: Corpus, cache: Path, text: str, units: Mapping[str, FileUnits]
+) -> dict[str, list[frozenset[Match]]]:
+    """Per content and unit, the matches its fragment has inside the unit's lines."""
+    digests = sorted(
+        {unit.fragment for item in units.values() for unit in item.units}
+    )
+    by_fragment: dict[str, set[Match]] = {}
+    if digests:
+        paths = tuple(_fragment_path(cache, d) for d in digests)
+        for hit in scan(text, paths, corpus.store.canary_dir):
+            by_fragment.setdefault(hit.file.stem, set()).add(
+                (hit.rule_id, hit.line, hit.end_line)
+            )
+    return {
+        cid: [
+            frozenset(
+                (rule, line + unit.offset, end + unit.offset)
+                for rule, line, end in by_fragment.get(unit.fragment, ())
+                if unit.first <= line + unit.offset
+                and end + unit.offset <= unit.last
+            )
+            for unit in item.units
+        ]
+        for cid, item in units.items()
+    }
+
+
+def _outermost_functions(root: Node) -> Iterator[Node]:
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if node.type == _FUNCTION:
+            yield node
+        else:
+            stack.extend(node.children)
+
+
+def _wrapper(node: Node) -> Node:
+    """The decorated definition around `node`, or `node` itself."""
+    parent = node.parent
+    return parent if parent is not None and parent.type == _DECORATED else node
+
+
+def _definition(node: Node) -> Node:
+    """The definition inside a decorated definition, or `node` itself."""
+    if node.type == _DECORATED:
+        inner = node.child_by_field_name("definition")
+        if inner is not None:
+            return inner
+    return node
+
+
+def _rows(node: Node) -> tuple[int, int]:
+    return node.start_point.row + 1, node.end_point.row + 1
+
+
+def _header_rows(wrapper: Node, inner: Node) -> frozenset[int]:
+    """Lines from a class's first decorator to the colon of its header."""
+    colon = next(
+        (child for child in inner.children if child.type == ":"), inner
+    )
+    return frozenset(
+        range(wrapper.start_point.row + 1, colon.end_point.row + 2)
+    )
+
+
+def _enclosing_headers(node: Node) -> frozenset[int]:
+    rows: frozenset[int] = frozenset()
+    parent = node.parent
+    while parent is not None:
+        if parent.type == _CLASS:
+            rows |= _header_rows(_wrapper(parent), parent)
+        parent = parent.parent
+    return rows
+
+
+def _dedent(lines: list[bytes]) -> bytes:
+    text = b"\n".join(lines).decode("utf-8", "surrogateescape")
+    return textwrap.dedent(text).encode("utf-8", "surrogateescape")
+
+
+def _digest(fragment: bytes) -> str:
+    return hashlib.sha256(fragment).hexdigest()

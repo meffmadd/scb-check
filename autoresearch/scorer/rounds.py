@@ -11,12 +11,14 @@
    Contents that flag no validation line are not merged.
 4. Merged groups are ordered by their own mean τ over the validation series
    where they fire, highest first (ties by digest), and run through the
-   scored gates in that order, so `novelty` sees rules accepted earlier in
-   the same round.
+   scored gates in that order (`locality` first, at levels other than
+   `file`), so `novelty` sees rules accepted earlier in the same round.
 5. Accepted rules are staged in the state; the ledger gets one record per
    format rejection, one per evaluation and one for the round, appended at
    once (the commit point); then the staged rules are published and the
-   round's verdict file names each candidate with `accepted` or a gate name.
+   round's verdict file names each candidate with `accepted` or a gate name
+   (and, at levels other than `file`, the locality shares of each
+   evaluated candidate).
    An interrupted round is either fully recorded or not at all, and the
    next round starts by finishing or discarding what it left.
 
@@ -38,6 +40,7 @@ from autoresearch.scorer.astgrep import require_ast_grep
 from autoresearch.scorer.binding import current_binding
 from autoresearch.scorer.binding import require_binding
 from autoresearch.scorer.gates import FORMAT
+from autoresearch.scorer.gates import LOCALITY
 from autoresearch.scorer.gates import OwnTrend
 from autoresearch.scorer.gates import measure
 from autoresearch.scorer.gates import own_trend
@@ -163,6 +166,7 @@ class _Round:
             "seed": settings.seed,
         }
         self.verdicts: dict[str, str] = {}
+        self.locality: dict[str, dict[str, float | None]] = {}
         self.answered: list[str] = []
         self.records: list[dict[str, Any]] = []
 
@@ -291,6 +295,11 @@ class _Round:
                 newly_accepted.append(group.representative)
             for member in group.members:
                 self.verdicts[member.name] = outcome
+                if LOCALITY in measures:
+                    self.locality[member.name] = {
+                        "survival": measures[LOCALITY]["survival"],
+                        "extra": measures[LOCALITY]["extra_share"],
+                    }
             self.records.append(
                 {
                     **self.common,
@@ -316,11 +325,19 @@ class _Round:
         }
         total = self.state.ledger.evaluated_total() + len(evaluated)
         ordered = {name: self.verdicts[name] for name in sorted(self.verdicts)}
+        # The locality shares go to the round's verdict file, which only
+        # the experimenter reads; the verdicts returned below carry none.
+        shares = (
+            {"locality": {n: self.locality[n] for n in sorted(self.locality)}}
+            if self.settings.locality is not None
+            else {}
+        )
         self.records.append(
             {
                 **self.common,
                 "kind": "round",
                 "verdicts": ordered,
+                **shares,
                 "answered_from_ledger": self.answered,
                 "evaluated_total": total,
                 "accepted_total": accepted_total,

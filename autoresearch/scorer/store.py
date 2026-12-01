@@ -210,6 +210,7 @@ class Store:
             "contents",
             "candidates",
             "canary",
+            "locality",
         ):
             shutil.rmtree(self.root / name, ignore_errors=True)
         (self.root / _META).unlink(missing_ok=True)

@@ -1,0 +1,541 @@
+"""The locality gate (#42), with the real ast-grep on small stores built here.
+
+The rules are reduced versions of the two families the first proposer run
+accepted (a copy of a node in an earlier function; a pattern after the n-th
+definition of a module) and of rules that are local in one sense but not the
+other. Native rules do not matter here, so the pipeline's scan is faked;
+every candidate scan uses the real binary.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+from experiment_support import Experiment
+from experiment_support import Run
+from experiment_support import build_experiment
+from experiment_support import write_settings
+from scorer_support import Bench
+from scorer_support import FakeSg
+
+from autoresearch.scorer.locality import measure_locality
+from autoresearch.scorer.settings import Locality
+from autoresearch.scorer.state import ExperimentState
+from autoresearch.scorer.store import Corpus
+from autoresearch.scorer.store import build
+from autoresearch.scorer.store import load_corpus
+
+FUNCTION = Locality("function", 0.95, 0.05, 1)
+LINE = Locality("line", 0.95, 0.05, 1)
+
+APP = '''"""An agent-written module."""
+
+import os
+
+
+def load(path):
+    if path is None:
+        raise ValueError("a path is required here")
+    items = []
+    items.append(path)
+    items.append(path.upper())
+    return items
+
+
+def save(path, data):
+    if path is None:
+        raise ValueError("a path is required here")
+    print(data == None)
+    return str(data)
+
+
+class Store:
+    def __init__(self, root):
+        self.root = root
+
+    def helper(self, value):
+        return value + 1
+
+    def size(self):
+        return len(self.root)
+
+
+def main():
+    load("a")
+    save("a", None)
+    value = os.getpid()
+    if value == None:
+        pass
+    elif value == None: pass
+    else: pass
+    try:
+        main()
+    except ValueError: pass
+    return str(value)
+'''
+
+COPY_IN_EARLIER_FUNCTION = r"""
+id: auto-copied-literal
+language: python
+severity: info
+message: A string copied from an earlier function drifts; name it once.
+rule:
+  kind: string
+  pattern: $S
+  regex: "^[\"'][^\"']{12,}[\"']$"
+  inside:
+    kind: function_definition
+    stopBy: end
+    follows:
+      stopBy: end
+      any: [{kind: function_definition}, {kind: decorated_definition}]
+      has: {stopBy: end, pattern: $S}
+"""
+
+AFTER_NTH_DEFINITION = """
+id: auto-late-str
+language: python
+severity: info
+message: A late str() coercion in a large module; convert once.
+rule:
+  pattern: str($X)
+  inside:
+    stopBy: end
+    any: [{kind: function_definition}, {kind: class_definition}, {kind: decorated_definition}]
+    inside: {kind: module}
+    nthChild:
+      position: n+2
+      ofRule: {any: [{kind: function_definition}, {kind: class_definition}, {kind: decorated_definition}]}
+"""
+
+PLAIN = """
+id: auto-none-equality
+language: python
+severity: info
+message: Compare with None by identity.
+rule:
+  pattern: $A == None
+"""
+
+FOLLOWS_SIBLING = r"""
+id: auto-append-run
+language: python
+severity: info
+message: Consecutive appends; extend once.
+rule:
+  kind: expression_statement
+  has: {kind: call, has: {kind: attribute, regex: '\.append$'}}
+  follows:
+    kind: expression_statement
+    has: {kind: call, has: {kind: attribute, regex: '\.append$'}}
+"""
+
+METHOD_WITHOUT_SELF = """
+id: auto-method-without-self
+language: python
+severity: info
+message: A method that never uses self; make it a function.
+rule:
+  kind: function_definition
+  inside: {kind: block, inside: {kind: class_definition}}
+  has:
+    field: parameters
+    has: {kind: identifier, nthChild: 1, regex: '^self$'}
+  not:
+    has: {field: body, has: {stopBy: end, kind: identifier, regex: '^self$'}}
+"""
+
+NEVER_CALLED = """
+id: auto-never-called
+language: python
+severity: info
+message: A function nothing in the module calls.
+rule:
+  kind: identifier
+  pattern: $F
+  inside: {field: name, kind: function_definition}
+  not:
+    inside:
+      kind: module
+      stopBy: end
+      has: {stopBy: end, kind: call, has: {field: function, pattern: $F}}
+"""
+
+BIG_CLASS_NAME = """
+id: auto-big-class-name
+language: python
+severity: info
+message: The name of a class with three or more members.
+rule:
+  kind: identifier
+  inside:
+    field: name
+    kind: class_definition
+    has: {field: body, has: {nthChild: 3}}
+"""
+
+WHOLE_MODULE = """
+id: auto-module-with-class
+language: python
+severity: info
+message: A module that holds a class.
+rule:
+  kind: module
+  has: {kind: class_definition}
+"""
+
+GUARD_RAISE = """
+id: auto-guard-raise
+language: python
+severity: info
+message: A guard that raises; validate at the boundary.
+rule:
+  kind: if_statement
+  has: {kind: block, has: {kind: raise_statement}}
+"""
+
+NO_MATCH = """
+id: auto-nothing
+language: python
+severity: info
+message: Matches nothing here.
+rule:
+  pattern: never_called_anywhere($$$A)
+"""
+
+
+def _clause(kind: str) -> str:
+    return f"""
+id: auto-lone-{kind.replace("_", "-")}
+language: python
+severity: info
+message: A one-line {kind}.
+rule:
+  kind: {kind}
+"""
+
+
+@pytest.fixture
+def store_of(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> Callable[..., Corpus]:
+    """A validation store holding the given files, one snapshot."""
+    monkeypatch.delenv("SCB_CHECK_EXTRA_SLOP_RULES", raising=False)
+    monkeypatch.setattr("scb_check.pipeline.run_sg", FakeSg())
+
+    def make(**files: str) -> Corpus:
+        snapshot = bench.snapshot(
+            "s1", {f"{k}.py": v for k, v in files.items()}
+        )
+        manifest = bench.manifest("m", ["1"], {"p": {"1": snapshot}})
+        build(bench.store, (manifest,), bench.config, jobs=1, role="validation")
+        return load_corpus(bench.store)
+
+    return make
+
+
+@pytest.fixture
+def gate(
+    store_of: Callable[..., Corpus], tmp_path: Path
+) -> Callable[[str, Locality], dict[str, Any]]:
+    """The gate's values for a rule text on the store of `APP`."""
+    corpus = store_of(app=APP)
+
+    def measure(rule: str, locality: Locality) -> dict[str, Any]:
+        path = tmp_path / "rule.yml"
+        path.write_text(rule.lstrip(), encoding="utf-8")
+        return measure_locality(corpus, path, locality)
+
+    return measure
+
+
+@pytest.mark.parametrize(
+    "rule", [COPY_IN_EARLIER_FUNCTION, AFTER_NTH_DEFINITION]
+)
+@pytest.mark.parametrize("locality", [FUNCTION, LINE])
+def test_both_accepted_families_fail_at_function_and_line(
+    gate: Callable[[str, Locality], dict[str, Any]],
+    rule: str,
+    locality: Locality,
+) -> None:
+    """A copy of an earlier function's node and a late-module pattern fail."""
+    result = gate(rule, locality)
+
+    assert result["matches"] > 0
+    assert result["survived"] == 0
+    assert result["pass"] is False
+
+
+@pytest.mark.parametrize("locality", [FUNCTION, LINE])
+def test_a_plain_one_statement_rule_passes(
+    gate: Callable[[str, Locality], dict[str, Any]], locality: Locality
+) -> None:
+    """A pattern on one statement survives, also in an `if` or `elif` line."""
+    result = gate(PLAIN, locality)
+
+    assert result["matches"] == 3
+    assert (result["survival"], result["extra"]) == (1.0, 0)
+    assert result["pass"] is True
+
+
+def test_a_rule_on_the_neighbouring_statement_passes_function_fails_line(
+    gate: Callable[[str, Locality], dict[str, Any]],
+) -> None:
+    """A rule that reads the previous statement is local to its function only."""
+    function = gate(FOLLOWS_SIBLING, FUNCTION)
+    line = gate(FOLLOWS_SIBLING, LINE)
+
+    assert (function["matches"], function["survived"]) == (1, 1)
+    assert function["pass"] is True
+    assert (line["matches"], line["survived"]) == (1, 0)
+
+
+def test_a_method_rule_sees_its_class_header(
+    gate: Callable[[str, Locality], dict[str, Any]],
+) -> None:
+    """A method that never uses self is found in its unit, with the class header."""
+    result = gate(METHOD_WITHOUT_SELF, FUNCTION)
+
+    assert (result["matches"], result["survived"]) == (1, 1)
+    assert result["pass"] is True
+
+
+def test_the_negation_trick_is_caught_by_the_extra_share(
+    gate: Callable[[str, Locality], dict[str, Any]],
+) -> None:
+    """'Never called in the module' keeps its matches but gains new ones."""
+    result = gate(NEVER_CALLED, FUNCTION)
+
+    assert result["survival"] == 1.0
+    assert result["extra"] >= 2
+    assert result["pass"] is False
+
+
+def test_a_class_header_match_does_not_carry_the_class_body(
+    gate: Callable[[str, Locality], dict[str, Any]],
+) -> None:
+    """The name of a class with three members is not found from its header."""
+    result = gate(BIG_CLASS_NAME, FUNCTION)
+
+    assert (result["matches"], result["survived"]) == (1, 0)
+    assert result["pass"] is False
+
+
+def test_a_whole_module_match_fails(
+    gate: Callable[[str, Locality], dict[str, Any]],
+) -> None:
+    """A match spanning the module has no unit."""
+    result = gate(WHOLE_MODULE, FUNCTION)
+
+    assert (result["matches"], result["survived"]) == (1, 0)
+
+
+def test_a_match_longer_than_the_line_limit_fails_at_line(
+    gate: Callable[[str, Locality], dict[str, Any]],
+) -> None:
+    """Two-line guards fail with one line allowed and survive with two."""
+    one = gate(GUARD_RAISE, LINE)
+    two = gate(GUARD_RAISE, Locality("line", 0.95, 0.05, 2))
+
+    assert (one["matches"], one["survived"]) == (2, 0)
+    assert (two["survived"], two["extra"]) == (2, 0)
+    assert gate(GUARD_RAISE, FUNCTION)["pass"] is True
+
+
+@pytest.mark.parametrize(
+    "kind", ["elif_clause", "else_clause", "except_clause"]
+)
+def test_a_lone_clause_does_not_parse_as_its_clause_at_line(
+    gate: Callable[[str, Locality], dict[str, Any]], kind: str
+) -> None:
+    """A one-line `elif`, `else` or `except` clause cut out alone is no clause.
+
+    Patterns inside such a line still match (see the plain rule's `elif`).
+    """
+    assert gate(_clause(kind), FUNCTION)["pass"] is True
+    result = gate(_clause(kind), LINE)
+
+    assert (result["matches"], result["survived"]) == (1, 0)
+
+
+def test_a_rule_without_matches_passes(
+    gate: Callable[[str, Locality], dict[str, Any]],
+) -> None:
+    """Locality leaves a rule that matches nothing to `support`."""
+    result = gate(NO_MATCH, FUNCTION)
+
+    assert (result["matches"], result["survival"], result["pass"]) == (
+        0,
+        None,
+        True,
+    )
+
+
+def test_matches_in_a_file_that_does_not_parse_never_survive(
+    store_of: Callable[..., Corpus], tmp_path: Path
+) -> None:
+    """A rule matching mostly in a broken file fails at level function.
+
+    scb-check leaves such files out of a store, so the test breaks a stored
+    copy after the build.
+    """
+    corpus = store_of(
+        ok="def ok(a):\n    return a == None\n",
+        bad="def bad(a, b):\n    x = a == None\n    y = b == None\n",
+    )
+    (snapshot,) = corpus.snapshots.values()
+    bad = dict(snapshot.files)["bad.py"]
+    corpus.store.content_path(bad).write_text(
+        "def bad(a, b):\n    x = a == None\n    y = b == None\n)\n", "utf-8"
+    )
+    rule = tmp_path / "rule.yml"
+    rule.write_text(PLAIN.lstrip(), encoding="utf-8")
+
+    result = measure_locality(corpus, rule, FUNCTION)
+
+    assert result["matches"] == 3
+    assert result["survived"] == 1
+    assert (result["unparsed_contents"], result["unparsed_matches"]) == (1, 2)
+    assert result["pass"] is False
+
+
+# -- a round over role stores of real code -----------------------------------
+
+ROUND_RULES = {
+    "copy": COPY_IN_EARLIER_FUNCTION,
+    "late": AFTER_NTH_DEFINITION,
+    "plain": PLAIN,
+}
+FIXTURES = {
+    "copy": (
+        'def a():\n    return "the shared message text"\n\n\n'
+        'def b():\n    return "the shared message text"\n',
+        'def a():\n    return "the shared message text"\n',
+    ),
+    "late": (
+        "def a():\n    pass\n\n\ndef b(x):\n    return str(x)\n",
+        "def a(x):\n    return str(x)\n",
+    ),
+    "plain": ("flag = x == None\n", "flag = x is None\n"),
+}
+
+
+def agent_code(problem: str, step: int) -> str:  # noqa: ARG001 - every problem alike
+    """A module whose copied, late and plain patterns grow with the step."""
+    rows = ["def base(x):", '    return "the shared message text"', ""]
+    for index in range(4):
+        rows += (
+            [
+                f"def feature{index}(x):",
+                '    note = "the shared message text"',
+                "    flag = x == None",
+                "    return str(x)",
+                "",
+            ]
+            if index < step
+            else [
+                f"def feature{index}(x):",
+                "    note = x",
+                "    flag = x",
+                "    return x",
+                "",
+            ]
+        )
+    return "\n".join(rows) + "\n"
+
+
+@pytest.fixture(scope="module")
+def real(tmp_path_factory: pytest.TempPathFactory) -> Experiment:
+    """Role stores of `agent_code`; native rules faked, candidates scanned for real."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.delenv("SCB_CHECK_EXTRA_SLOP_RULES", raising=False)
+        patch.setattr("scb_check.pipeline.run_sg", FakeSg())
+        return build_experiment(
+            tmp_path_factory.mktemp("real"), code=agent_code
+        )
+
+
+def _round(real: Experiment, root: Path, level: str | None) -> Run:
+    settings = write_settings(
+        root / "config.toml",
+        locality=None
+        if level is None
+        else {
+            "level": level,
+            "min_survival": 0.95,
+            "max_extra": 0.05,
+            "max_match_lines": 1,
+        },
+    )
+    run = Run(real, ExperimentState(root / "state"), root / "candidates")
+    for name, rule in ROUND_RULES.items():
+        folder = root / "candidates" / name
+        (folder / "positive").mkdir(parents=True)
+        (folder / "negative").mkdir()
+        (folder / "rule.yml").write_text(rule.lstrip(), encoding="utf-8")
+        positive, negative = FIXTURES[name]
+        for index in range(2):
+            (folder / "positive" / f"p{index}.py").write_text(positive)
+            (folder / "negative" / f"n{index}.py").write_text(negative)
+    run.round(settings)
+    return run
+
+
+def _verdict_file(run: Run) -> dict[str, dict[str, Any]]:
+    entries = json.loads(run.state.verdict_file(1).read_text("utf-8"))
+    return {entry["candidate"]: entry for entry in entries}
+
+
+def test_at_level_file_both_families_are_accepted_without_locality(
+    real: Experiment, tmp_path: Path
+) -> None:
+    """Without the table nothing changes: no locality values anywhere."""
+    run = _round(real, tmp_path, None)
+
+    verdicts = _verdict_file(run)
+    assert {name: entry["verdict"] for name, entry in verdicts.items()} == {
+        "copy": "accepted",
+        "late": "accepted",
+        "plain": "accepted",
+    }
+    assert all(
+        set(entry) == {"candidate", "verdict"} for entry in verdicts.values()
+    )
+    assert all("locality" not in r["gates"] for r in run.records("evaluation"))
+
+
+@pytest.mark.parametrize("level", ["function", "line"])
+def test_both_families_fail_locality_and_a_plain_rule_is_accepted(
+    real: Experiment, tmp_path: Path, level: str
+) -> None:
+    """At a restricted level the accepted families get `locality`, first."""
+    run = _round(real, tmp_path, level)
+
+    verdicts = _verdict_file(run)
+    assert {name: entry["verdict"] for name, entry in verdicts.items()} == {
+        "copy": "locality",
+        "late": "locality",
+        "plain": "accepted",
+    }
+    assert (verdicts["copy"]["survival"], verdicts["copy"]["extra"]) == (
+        0.0,
+        0.0,
+    )
+    assert (verdicts["plain"]["survival"], verdicts["plain"]["extra"]) == (
+        1.0,
+        0.0,
+    )
+    gates = {r["candidates"][0]: r["gates"] for r in run.records("evaluation")}
+    assert set(gates["plain"]) == {
+        "locality",
+        "novelty",
+        "clean-ratio",
+        "support",
+        "trend",
+    }
+    assert gates["late"]["locality"]["level"] == level
+    assert gates["late"]["novelty"]["pass"] is True

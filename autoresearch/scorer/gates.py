@@ -1,14 +1,18 @@
 """The scoring gates a well-formed candidate passes through, in order.
 
-1. `novelty`: over the validation block's distinct contents, at least
+1. `locality` (levels `function` and `line` only; see `locality.py`): the
+   rule's validation matches survive when their fragment is scanned alone,
+   and the fragments of every file add almost no new matches. At level
+   `file` it is neither measured nor listed.
+2. `novelty`: over the validation block's distinct contents, at least
    `novelty_share` of the rule's flagged lines are flagged neither by a
    native rule nor by an already accepted auto rule. A rule that flags
    nothing passes vacuously (and fails `support`).
-2. `clean-ratio`: the rule's validation rate is at least `clean_ratio` times
+3. `clean-ratio`: the rule's validation rate is at least `clean_ratio` times
    its rate on the gate clean projects; a clean rate of zero passes.
-3. `support`: the rule flags a line in at least `min_series` validation
+4. `support`: the rule flags a line in at least `min_series` validation
    series.
-4. `trend`: over the validation series where it fires, the rule's own
+5. `trend`: over the validation series where it fires, the rule's own
    flat-adjusted mean τ is positive in at least `trend_share` of problem
    resamples. A resample without any defined τ counts as not positive.
 
@@ -25,6 +29,7 @@ from typing import Any
 
 from autoresearch.scorer.bootstrap import difference_interval
 from autoresearch.scorer.bootstrap import resample_weights
+from autoresearch.scorer.locality import measure_locality
 from autoresearch.scorer.rates import LineMap
 from autoresearch.scorer.rates import clean_mean_rate
 from autoresearch.scorer.rates import clean_rates
@@ -40,7 +45,8 @@ from autoresearch.scorer.store import Corpus
 from autoresearch.scorer.trend import summarize
 
 FORMAT = "format"
-SCORED_GATES = ("novelty", "clean-ratio", "support", "trend")
+LOCALITY = "locality"
+SCORED_GATES = (LOCALITY, "novelty", "clean-ratio", "support", "trend")
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,6 +133,7 @@ def measure(  # noqa: PLR0913 - the gates' inputs
 
     `lines` are the rule's validation lines, `covered` the validation lines
     of native rules and accepted auto rules, `trend` its own validation trend.
+    `locality` is measured only when the settings restrict the level.
     """
     flagged = line_count(lines)
     novel = sum(
@@ -136,7 +143,15 @@ def measure(  # noqa: PLR0913 - the gates' inputs
     bench = mean_rate(validation, lines)
     clean_lines = rule_lines(gate, rule_file)
     clean = clean_mean_rate(gate, clean_lines)
+    locality = (
+        {}
+        if settings.locality is None
+        else {
+            LOCALITY: measure_locality(validation, rule_file, settings.locality)
+        }
+    )
     return {
+        **locality,
         "novelty": {
             "flagged_lines": flagged,
             "novel_lines": novel,
@@ -163,8 +178,12 @@ def measure(  # noqa: PLR0913 - the gates' inputs
 
 
 def verdict(measures: Mapping[str, Mapping[str, Any]]) -> str:
-    """The first failed gate, or `accepted`."""
+    """The first measured gate that failed, or `accepted`."""
     return next(
-        (gate for gate in SCORED_GATES if not measures[gate]["pass"]),
+        (
+            gate
+            for gate in SCORED_GATES
+            if gate in measures and not measures[gate]["pass"]
+        ),
         "accepted",
     )
