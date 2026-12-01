@@ -35,6 +35,7 @@ from autoresearch.scorer.bootstrap import Interval
 from autoresearch.scorer.bootstrap import difference_interval
 from autoresearch.scorer.bootstrap import resample_weights
 from autoresearch.scorer.gates import own_trend
+from autoresearch.scorer.rates import clean_mean_rate
 from autoresearch.scorer.rates import line_count
 from autoresearch.scorer.rates import mean_rate
 from autoresearch.scorer.rates import passes_ratio
@@ -75,6 +76,7 @@ def run_final(
     test = load_corpus(layout.store("test"), unlock=True)
     clean = load_corpus(layout.store("final"), unlock=True)
     require_ast_grep(test.store.canary_dir)
+    clean_mean_rate(clean, {})
     started = _now()
     claim_for_final(
         (test.store.root, clean.store.root),
@@ -151,7 +153,7 @@ def _evaluate(
     test_lines = union_lines(rule_lines(test, file) for file in files)
     clean_lines = union_lines(rule_lines(clean, file) for file in files)
     bench_rate = mean_rate(test, test_lines)
-    clean_rate = mean_rate(clean, clean_lines)
+    clean_rate = clean_mean_rate(clean, clean_lines)
     success_interval = intervals[settings.final_confidence]
     interval_ok = success_interval.low is not None and success_interval.low > 0
     ratio_ok = passes_ratio(bench_rate, clean_rate, settings.final_clean_ratio)
@@ -237,7 +239,7 @@ def _rule_row(
     lines = rule_lines(test, rule.rule_file)
     on_test = own_trend(test, files, settings)
     bench = mean_rate(test, lines)
-    clean_rate = mean_rate(clean, rule_lines(clean, rule.rule_file))
+    clean_rate = clean_mean_rate(clean, rule_lines(clean, rule.rule_file))
     return {
         "rule_id": rule.rule_id,
         "lines_flagged": line_count(lines),

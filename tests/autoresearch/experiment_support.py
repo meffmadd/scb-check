@@ -189,6 +189,7 @@ def build_experiment(
     *,
     test_counts: Counts = rising_on_test,
     final_clean: str | None = None,
+    gate_extra: str | None = None,
 ) -> Experiment:
     """Write snapshots, clean projects and role stores under `root`."""
     snapshots = root / "snapshots"
@@ -242,10 +243,13 @@ def build_experiment(
         + "s9 = 9  # hit:auto-clean-only\n",
         "fin": final_clean or "".join(f"f{i} = {i}\n" for i in range(50)),
     }
+    clean = {"visible": ["viz"], "gate": ["big", "small"], "final": ["fin"]}
+    if gate_extra is not None:
+        clean_texts["extra"] = gate_extra
+        clean["gate"].append("extra")
     for name, text in clean_texts.items():
         (projects / name / "pkg").mkdir(parents=True)
         (projects / name / "pkg" / "__init__.py").write_text(text, "utf-8")
-    clean = {"visible": ["viz"], "gate": ["big", "small"], "final": ["fin"]}
     layout = DataLayout(root / "data")
     loaded = load_manifests(manifests)
     by_role = {

@@ -41,6 +41,7 @@ from autoresearch.scorer.gates import own_trend
 from autoresearch.scorer.gates import verdict
 from autoresearch.scorer.ledger import ACCEPTED
 from autoresearch.scorer.ledger import FinalLockError
+from autoresearch.scorer.rates import clean_mean_rate
 from autoresearch.scorer.rates import native_lines
 from autoresearch.scorer.rates import rule_lines
 from autoresearch.scorer.rates import union_lines
@@ -95,6 +96,7 @@ def run_round(
     validation = open_role(layout, "validation")
     gate = open_role(layout, "gate")
     require_ast_grep(validation.store.canary_dir)
+    clean_mean_rate(gate, {})
     state.recover()
     accepted = state.accepted_rules()
     work = _Round(state, settings, validation)

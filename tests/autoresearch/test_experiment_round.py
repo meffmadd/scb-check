@@ -7,12 +7,14 @@ from pathlib import Path
 
 import pytest
 from experiment_support import Run
+from experiment_support import build_experiment
 from experiment_support import candidate
 from scorer_support import RULE_A
 
 from autoresearch.scorer.ledger import ACCEPTED
 from autoresearch.scorer.ledger import Ledger
 from autoresearch.scorer.state import ExperimentState
+from autoresearch.scorer.store import StoreError
 
 
 @pytest.mark.parametrize(
@@ -432,3 +434,15 @@ def test_a_format_rejection_for_a_shared_id_is_not_final(run: Run) -> None:
     run.add("one", "auto-good")
 
     assert run.round()["verdicts"] == {"one": ACCEPTED}
+
+
+@pytest.mark.usefixtures("fakes")
+def test_a_clean_project_without_code_stops_the_round(tmp_path: Path) -> None:
+    """A clean project without code stops the round."""
+    experiment = build_experiment(tmp_path / "x", gate_extra="# nothing\n")
+    hollow = Run(experiment, ExperimentState(tmp_path / "s"), tmp_path / "c")
+    hollow.add("common", "auto-common")
+
+    with pytest.raises(StoreError, match="without SLOC"):
+        hollow.round()
+    assert hollow.state.ledger.records() == ()

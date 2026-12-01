@@ -226,7 +226,10 @@ uv run python -m autoresearch.scorer round CANDIDATES_DIR --state autoresearch/o
 
 A **rate** is flagged SLOC lines over SLOC lines: per problem over the
 distinct contents of all its checkpoints in all manifests, per clean project
-over its files, then averaged over problems or projects.
+over its files, then averaged over problems or projects. A clean project
+without SLOC, or a clean store without projects, is an error: a round or
+the final stops before scoring instead of letting every rule pass
+`clean-ratio`.
 
 The round writes:
 

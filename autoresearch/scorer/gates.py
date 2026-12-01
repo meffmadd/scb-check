@@ -26,10 +26,11 @@ from typing import Any
 from autoresearch.scorer.bootstrap import difference_interval
 from autoresearch.scorer.bootstrap import resample_weights
 from autoresearch.scorer.rates import LineMap
+from autoresearch.scorer.rates import clean_mean_rate
+from autoresearch.scorer.rates import clean_rates
 from autoresearch.scorer.rates import line_count
 from autoresearch.scorer.rates import mean_rate
 from autoresearch.scorer.rates import passes_ratio
-from autoresearch.scorer.rates import rates
 from autoresearch.scorer.rates import ratio
 from autoresearch.scorer.rates import rule_lines
 from autoresearch.scorer.scoring import RuleSet
@@ -134,7 +135,7 @@ def measure(  # noqa: PLR0913 - the gates' inputs
     )
     bench = mean_rate(validation, lines)
     clean_lines = rule_lines(gate, rule_file)
-    clean = mean_rate(gate, clean_lines)
+    clean = clean_mean_rate(gate, clean_lines)
     return {
         "novelty": {
             "flagged_lines": flagged,
@@ -147,7 +148,7 @@ def measure(  # noqa: PLR0913 - the gates' inputs
             "clean_rate": clean,
             "ratio": ratio(bench, clean),
             "clean_lines": line_count(clean_lines),
-            "clean_rates": rates(gate, clean_lines),
+            "clean_rates": clean_rates(gate, clean_lines),
             "pass": passes_ratio(bench, clean, settings.clean_ratio),
         },
         "support": {

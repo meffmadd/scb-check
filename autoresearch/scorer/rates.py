@@ -6,7 +6,8 @@ over the distinct contents of all its snapshots in all manifests; a clean
 project's rate over its files (a clean project is a single-snapshot series,
 named after the project, so the same function serves both). A block's or
 role's rate is the mean of those per-problem rates, so that no single large
-codebase decides it; problems without SLOC are left out.
+codebase decides it; benchmark problems without SLOC are left out, while a
+clean project without SLOC, or a clean store without projects, is an error.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from pathlib import Path
 
 from autoresearch.scorer.candidates import candidate_lines
 from autoresearch.scorer.store import Corpus
+from autoresearch.scorer.store import StoreError
 
 type LineMap = Mapping[str, frozenset[int]]
 
@@ -46,6 +48,30 @@ def rates(corpus: Corpus, lines: LineMap) -> dict[str, float]:
             flagged = sum(len(lines.get(cid, ())) for cid in ids)
             result[problem] = flagged / sloc
     return result
+
+
+def clean_rates(corpus: Corpus, lines: LineMap) -> dict[str, float]:
+    """Rate per clean project; raises `StoreError` on an empty project or store.
+
+    A clean project without SLOC would otherwise drop out of the mean, and a
+    store without any would make every rule pass `clean-ratio`.
+    """
+    projects = problem_contents(corpus)
+    if not projects:
+        raise StoreError(f"clean store at {corpus.store.root} has no projects")
+    per_project = rates(corpus, lines)
+    if empty := sorted(projects.keys() - per_project.keys()):
+        raise StoreError(
+            f"clean store at {corpus.store.root} has projects without SLOC: "
+            f"{empty!r}"
+        )
+    return per_project
+
+
+def clean_mean_rate(corpus: Corpus, lines: LineMap) -> float:
+    """Mean of the per-project rates; raises on an empty project or store."""
+    per_project = clean_rates(corpus, lines)
+    return sum(per_project.values()) / len(per_project)
 
 
 def mean_rate(corpus: Corpus, lines: LineMap) -> float | None:
