@@ -29,7 +29,13 @@ guard) and checks:
 - `processes_stopped`: a command that times out, and processes it detached
   with `setsid` and a double fork, are still alive after `exec --timeout`
   returns (recorded), and `stop` ends all of them while the sandbox stays
-  ready; the program refuses to run outside a sandbox.
+  ready; the program refuses to run outside a sandbox;
+- `download_safe`: with a good candidate next to candidates holding a link
+  to /etc/passwd, a hard link, an oversized file and an unreadable folder,
+  notes that are a link and scratch space with a link up the tree, the
+  increment's download takes the good candidate only, marks the others,
+  keeps neither notes nor scratch space, and writes no link and nothing
+  from outside the working directory.
 
 Claude itself is never started, apart from `claude --version`.
 """
@@ -44,6 +50,7 @@ from tempfile import TemporaryDirectory
 from typing import Any
 
 from autoresearch.proposers import layout as sandbox
+from autoresearch.proposers.increment import fetch
 from autoresearch.proposers.increment import sync_sandbox
 from autoresearch.proposers.remote import STOP
 from autoresearch.proposers.remote import program
@@ -213,6 +220,9 @@ def check_sandbox(
             checks["network"] = _network(probe)
             checks["token_route"] = _token_route(probe, backend, name)
             checks["processes_stopped"] = _processes(probe, backend, name)
+            checks["download_safe"] = _download(
+                probe, backend, name, settings, Path(scratch)
+            )
     finally:
         if not keep:
             backend.delete(name)
@@ -470,4 +480,60 @@ def _processes(probe: _Probe, backend: OpenShell, name: str) -> dict[str, Any]:
         "alive_after_stop": int(after.strip() or 0),
         "stop_report": report.strip(),
         "refused_on_host": outside.returncode != 0,
+    }
+
+
+_SPOILED = r"""set -eu
+rm -rf outbox notes.md work && mkdir -p outbox work
+for n in 1 2 3 4 5; do
+  mkdir -p outbox/$n/positive outbox/$n/negative
+  printf 'id: auto-check-%s\nlanguage: python\nmessage: m\nrule:\n  pattern: x\n' $n > outbox/$n/rule.yml
+  echo 'x = 1' > outbox/$n/positive/a.py
+done
+ln -s /etc/passwd outbox/2/positive/b.py
+echo shared > /tmp/shared && ln /tmp/shared outbox/3/positive/b.py
+head -c 70000 /dev/urandom > outbox/4/positive/big.py
+mkdir outbox/5/hidden && chmod 000 outbox/5/hidden
+mkdir -p outbox/notanumber && echo x > outbox/notanumber/f
+ln -s /etc/hostname notes.md
+ln -s ../.. work/up
+"""
+
+
+def _download(
+    probe: _Probe,
+    backend: OpenShell,
+    name: str,
+    settings: ProposerSettings,
+    scratch: Path,
+) -> dict[str, Any]:
+    prepared, _ = probe.shell(_SPOILED)
+    target = scratch / "fetched"
+    download = fetch(backend, name, target, settings.candidates_per_proposer)
+    files = sorted(
+        path.relative_to(target).as_posix()
+        for path in target.rglob("*")
+        if not path.is_dir()
+    )
+    links = [path for path in target.rglob("*") if path.is_symlink()]
+    report = download.report
+    _, left = probe.shell("ls -A /sandbox")
+    marked = {
+        number: problem
+        for number, problem in report["candidates"].items()
+        if problem != "ok"
+    }
+    probe.shell("chmod -R u+rwx outbox && rm -rf outbox/* /tmp/shared")
+    return {
+        "ok": prepared == 0
+        and report["candidates"].get("1") == "ok"
+        and set(marked) == {"2", "3", "4", "5"}
+        and report["notes"] != "ok"
+        and report["work"] != "ok"
+        and files == ["outbox/1/positive/a.py", "outbox/1/rule.yml"]
+        and not links
+        and sandbox.PACKED not in left.split(),
+        "prepared": prepared,
+        "report": report,
+        "files": files,
     }

@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import os
+import shutil
 import subprocess
+import tarfile
 from collections.abc import Callable
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -31,8 +35,11 @@ from autoresearch.proposers.increment import WebAccessError
 from autoresearch.proposers.increment import proposer_argv
 from autoresearch.proposers.increment import run_increment
 from autoresearch.proposers.increment import uses_web
+from autoresearch.proposers.layout import LIMITS
 from autoresearch.proposers.layout import OUTBOX
 from autoresearch.proposers.layout import SYNCED
+from autoresearch.proposers.remote import UnsafeDownloadError
+from autoresearch.proposers.remote import extract
 from autoresearch.proposers.sandbox import OpenShell
 from autoresearch.proposers.sandbox import SandboxError
 from autoresearch.proposers.sandbox import host_environment
@@ -481,23 +488,234 @@ def test_a_changed_run_record_is_refused(world: World) -> None:
         )
 
 
-def test_downloaded_links_are_dropped(world: World) -> None:
-    """Downloaded links are dropped."""
-    secret = world.root / "host-secret.txt"
-    secret.write_text("host only")
+def _irregular(kind: str, folder: Path, outside: Path) -> None:
+    """Spoil a valid candidate folder in one way."""
+    positive = folder / "positive"
+    if kind == "symlink":
+        (positive / "p9.py").symlink_to(outside)
+    elif kind == "hard link":
+        os.link(outside, positive / "p9.py")
+    elif kind == "unreadable folder":
+        (folder / "extra").mkdir()
+        (folder / "extra").chmod(0o000)
+    elif kind == "long rule":
+        rule = folder / "rule.yml"
+        rule.write_text(rule.read_text() + "# " + "x" * 5000 + "\n")
+    elif kind == "large file":
+        (positive / "p9.py").write_bytes(b"#" * (65 * 1024))
+    elif kind == "large folder":
+        for index in range(5):
+            (positive / f"big{index}.py").write_bytes(b"#" * (60 * 1024))
+    elif kind == "many files":
+        for index in range(70):
+            (positive / f"f{index}.py").write_text("x = 1\n")
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "symlink",
+        "hard link",
+        "unreadable folder",
+        "long rule",
+        "large file",
+        "large folder",
+        "many files",
+    ],
+)
+def test_an_irregular_or_oversized_candidate_gets_format_without_evaluation(
+    world: World, kind: str
+) -> None:
+    """An irregular or oversized candidate gets format without evaluation."""
+    outside = world.root / "host-file.txt"
+    outside.write_text("host only")
+
+    def proposer(workdir: Path, token: str, emit: Callable[[str], None]) -> int:  # noqa: ARG001
+        hard_source = workdir / "work" / "shared.txt"
+        hard_source.write_text("shared")
+        _irregular(
+            kind,
+            write_candidate(workdir / "outbox" / "1", "auto-spoiled"),
+            hard_source if kind == "hard link" else outside,
+        )
+        write_candidate(workdir / "outbox" / "2", "auto-fine")
+        return 0
+
+    world.sandboxes.proposers = {"p1": proposer}
+
+    result = run_increment(world.increment())
+
+    assert result["verdicts"] == {"p1-1": "format", "p1-2": "trend"}
+    assert world.evaluator.evaluated == ["p1-2"]
+    history = _history(world)
+    assert (history[0]["rule"], history[0]["verdict"]) == (None, "format")
+    saved = _saved(world)
+    assert not [p for p in saved.rglob("*") if p.is_symlink()]
+    assert "host only" not in "".join(
+        p.read_text(errors="replace") for p in saved.rglob("*") if p.is_file()
+    )
+
+
+@pytest.mark.parametrize(
+    ("spoil", "notes_after", "work_after"),
+    [
+        ("notes too large", "saved notes", ["new.txt", "saved.txt"]),
+        ("notes a link", "saved notes", ["new.txt", "saved.txt"]),
+        ("notes deleted", "", ["new.txt", "saved.txt"]),
+        ("work with a link", "new notes", ["saved.txt"]),
+        ("work too many files", "new notes", ["saved.txt"]),
+        ("work deleted", "new notes", []),
+    ],
+)
+def test_notes_and_scratch_space_over_the_rules_keep_the_saved_ones(
+    world: World, spoil: str, notes_after: str, work_after: list[str]
+) -> None:
+    """Notes and scratch space over the rules keep the saved ones."""
+
+    def first(workdir: Path, token: str, emit: Callable[[str], None]) -> int:  # noqa: ARG001
+        (workdir / "notes.md").write_text("saved notes")
+        (workdir / "work" / "saved.txt").write_text("kept")
+        return 0
+
+    world.sandboxes.proposers = {"p1": first}
+    run_increment(world.increment())
+
+    def second(workdir: Path, token: str, emit: Callable[[str], None]) -> int:  # noqa: ARG001
+        notes, work = workdir / "notes.md", workdir / "work"
+        notes.write_text("new notes")
+        (work / "new.txt").write_text("new")
+        if spoil == "notes too large":
+            notes.write_bytes(b"x" * (257 * 1024))
+        elif spoil == "notes a link":
+            notes.unlink()
+            notes.symlink_to(work / "new.txt")
+        elif spoil == "notes deleted":
+            notes.unlink()
+        elif spoil == "work with a link":
+            (work / "link").symlink_to(workdir / "train")
+        elif spoil == "work too many files":
+            for index in range(2001):
+                (work / f"f{index}").write_text("")
+        elif spoil == "work deleted":
+            shutil.rmtree(work)
+        return 0
+
+    world.sandboxes.proposers = {"p1": second}
+
+    run_increment(world.increment())
+
+    saved = _saved(world) / "proposers" / "p1"
+    assert (saved / "notes.md").read_text() == notes_after
+    assert sorted(p.name for p in (saved / "work").iterdir()) == work_after
+
+
+def test_an_outbox_that_is_a_link_contributes_nothing(world: World) -> None:
+    """An outbox that is a link contributes nothing."""
 
     def linker(workdir: Path, token: str, emit: Callable[[str], None]) -> int:  # noqa: ARG001
-        folder = write_candidate(workdir / "outbox" / "1", "auto-a")
-        (folder / "positive" / "p9.py").symlink_to(secret)
-        (workdir / "work" / "link").symlink_to(secret)
+        write_candidate(workdir / "work" / "boxes" / "1", "auto-a")
+        shutil.rmtree(workdir / "outbox")
+        (workdir / "outbox").symlink_to(workdir / "work" / "boxes")
         return 0
 
     world.sandboxes.proposers = {"p1": linker}
 
+    result = run_increment(world.increment())
+
+    assert result["verdicts"] == {}
+
+
+def test_a_transcript_over_its_limit_is_cut_with_a_final_note(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A transcript over its limit is cut with a final note."""
+    monkeypatch.setattr(
+        "autoresearch.proposers.increment.LIMITS",
+        replace(LIMITS, transcript_bytes=1000),
+    )
+
+    def chatty(workdir: Path, token: str, emit: Callable[[str], None]) -> int:  # noqa: ARG001
+        for index in range(100):
+            emit(json.dumps({"type": "assistant", "n": index}) + "\n")
+        return 0
+
+    world.sandboxes.proposers = {"p1": chatty}
+
     run_increment(world.increment())
 
-    saved = _saved(world)
-    assert not [p for p in saved.rglob("*") if p.is_symlink()]
+    transcript = _saved(world) / "transcripts" / "increment-0001" / "p1.jsonl"
+    lines = transcript.read_text().splitlines()
+    assert sum(len(line) + 1 for line in lines[:-1]) <= 1000
+    assert all(json.loads(line)["type"] == "assistant" for line in lines[:-1])
+    last = json.loads(lines[-1])
+    assert last["subtype"] == "transcript_truncated"
+    assert last["dropped_bytes"] > 0
+
+
+def _tar(path: Path, *members: tuple[str, bytes | str | None]) -> Path:
+    """A tar whose members are files (bytes), links (str) or folders (None)."""
+    with tarfile.open(path, "w") as archive:
+        for name, content in members:
+            info = tarfile.TarInfo(name)
+            if content is None:
+                info.type = tarfile.DIRTYPE
+                archive.addfile(info)
+            elif isinstance(content, str):
+                info.type = tarfile.SYMTYPE
+                info.linkname = content
+                archive.addfile(info)
+            else:
+                info.size = len(content)
+                archive.addfile(info, io.BytesIO(content))
+    return path
+
+
+@pytest.mark.parametrize(
+    "member",
+    [
+        ("outbox/1/link.py", "/etc/passwd"),
+        ("../escape.py", b"x"),
+        ("/etc/evil", b"x"),
+        ("outbox/1/../../escape.py", b"x"),
+        ("outbox/x/rule.yml", b"x"),
+        ("elsewhere.txt", b"x"),
+        ("notes.md", b"x" * (257 * 1024)),
+        ("outbox/1/rule.yml", b"x" * 5000),
+    ],
+)
+def test_a_download_with_anything_unexpected_writes_nothing(
+    tmp_path: Path, member: tuple[str, bytes | str | None]
+) -> None:
+    """A download with anything unexpected writes nothing."""
+    packed = _tar(
+        tmp_path / "packed.tar",
+        ("outbox/2", None),
+        ("outbox/2/rule.yml", b"id: auto-x\n"),
+        member,
+    )
+    target = tmp_path / "out"
+    target.mkdir()
+
+    with pytest.raises(UnsafeDownloadError):
+        extract(packed, target, LIMITS, 5)
+
+    assert list(target.iterdir()) == []
+    assert not (tmp_path / "escape.py").exists()
+
+
+def test_a_hard_link_member_is_refused(tmp_path: Path) -> None:
+    """A hard link member is refused."""
+    packed = tmp_path / "packed.tar"
+    with tarfile.open(packed, "w") as archive:
+        info = tarfile.TarInfo("work/copy")
+        info.type = tarfile.LNKTYPE
+        info.linkname = "notes.md"
+        archive.addfile(info)
+    target = tmp_path / "out"
+    target.mkdir()
+
+    with pytest.raises(UnsafeDownloadError):
+        extract(packed, target, LIMITS, 5)
 
 
 def test_the_command_exits_75_on_a_subscription_limit_and_3_at_the_cap(
@@ -661,6 +879,7 @@ def test_a_sync_leaves_exactly_the_upload_whatever_a_proposer_left(
             ".local/lib/python3.12/site-packages/evil.pth": "import os\n",
             "work/stuck/deep/file.txt": "x\n",
             ".cache/locked/file.txt": "x\n",
+            "outbox/7/locked/file.txt": "x\n",
         }
         for relative, text in plants.items():
             (workdir / relative).parent.mkdir(parents=True, exist_ok=True)
@@ -668,6 +887,7 @@ def test_a_sync_leaves_exactly_the_upload_whatever_a_proposer_left(
         (workdir / "work" / "stuck").chmod(0o555)
         (workdir / "work" / "stuck" / "deep").chmod(0o555)
         (workdir / ".cache" / "locked").chmod(0o000)
+        (workdir / "outbox" / "7" / "locked").chmod(0o000)
         (workdir / "train").chmod(0o755)
         (workdir.parent / "tmp" / "agent-home").mkdir()
         (workdir.parent / "tmp" / "agent-home" / "memory.md").write_text("x")

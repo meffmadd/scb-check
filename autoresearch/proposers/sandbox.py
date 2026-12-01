@@ -21,13 +21,22 @@ from collections.abc import Callable
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import IO, Protocol
 
+from autoresearch.proposers.layout import LIMITS
 from autoresearch.proposers.layout import WORKDIR
 
 type LineSink = Callable[[str], None]
 
 _GRACE_SECONDS = 120
+
+
+def _bounded(stream: IO[bytes], limit: int) -> bytes:
+    """Read a stream to its end, keeping at most `limit` bytes."""
+    kept = stream.read(limit)
+    while stream.read(1 << 16):
+        pass
+    return kept
 
 
 TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN"  # noqa: S105 - the variable's name
@@ -195,7 +204,8 @@ class OpenShell:
         process.stdin.close()
         errors: list[bytes] = []
         reader = threading.Thread(
-            target=lambda: errors.append(stderr.read()), daemon=True
+            target=lambda: errors.append(_bounded(stderr, LIMITS.error_bytes)),
+            daemon=True,
         )
         reader.start()
         timer = (
@@ -206,7 +216,9 @@ class OpenShell:
         if timer:
             timer.start()
         try:
-            for raw in process.stdout:
+            # A line longer than the limit arrives in pieces, so that no
+            # single read holds more than that in memory.
+            while raw := process.stdout.readline(LIMITS.output_line_bytes):
                 if on_line is not None:
                     on_line(raw.decode("utf-8", errors="replace"))
             status = process.wait()

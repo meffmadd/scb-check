@@ -217,7 +217,7 @@ class FakeSandboxes:
         self.unstoppable.discard(name)
         workdir = self.sandboxes.pop(name, None)
         if workdir is not None:
-            subprocess.run(["chmod", "-R", "u+w", str(workdir)], check=False)  # noqa: S603, S607 - test cleanup
+            subprocess.run(["chmod", "-R", "u+rwx", str(workdir.parent)], check=False)  # noqa: S603, S607 - test cleanup
             shutil.rmtree(workdir.parent)
 
     def image_id(self) -> str:  # noqa: D102 - see Backend
@@ -231,6 +231,7 @@ class FakeEvaluator:
     verdicts: Mapping[str, str] = field(default_factory=dict)
     failure: BaseException | None = None
     calls: int = 0
+    evaluated: list[str] = field(default_factory=list)
 
     def __call__(self, candidates: Path, evaluation: Path) -> RoundOutcome:
         """Evaluate the candidates folder against `evaluation`."""
@@ -245,6 +246,7 @@ class FakeEvaluator:
             else set()
         )
         verdicts = {}
+        self.evaluated.extend(sorted(p.name for p in candidates.iterdir()))
         for folder in sorted(candidates.iterdir()):
             text = (folder / "rule.yml").read_text("utf-8")
             rule_id = yaml.safe_load(text)["id"]

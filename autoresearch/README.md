@@ -546,7 +546,32 @@ allowlist (the train and visible role manifests, the bundled rules, the
 documentation, the saved state). Before anything is uploaded, the guard
 refuses the whole upload if any file's SHA-256 equals a Python content of
 the validation, test, gate or final store that is not also in the train or
-visible store. Downloads keep only folders and regular files.
+visible store.
+
+### What comes back, and its limits
+
+After a run (and after its processes are stopped) the host never downloads
+a folder. A program it sends packs one tar inside the sandbox; the host
+downloads that single file and checks every member again before writing it.
+The tar holds only folders and regular files with one link each; links are
+never followed. Observed in a real sandbox, `openshell sandbox download`
+itself refuses a top-level link that resolves outside `/sandbox` (but
+follows one that stays inside), returns links inside a folder as links,
+returns a hard link as a copy of its target, and accepts `..` while the
+path stays inside `/sandbox`; none of that matters once only the packed
+file is downloaded.
+
+| What | Rule (per run) |
+|---|---|
+| a candidate (`outbox/<n>`, the first 5 by number) | only folders and regular files with one link, readable; `rule.yml` at most 4 KiB; at most 64 files, each at most 64 KiB, 256 KiB in all. Otherwise it gets `format` from the increment, without reaching the round, and its rule text is not recorded |
+| other entries of `outbox/` | ignored |
+| `notes.md` | a regular file of at most 256 KiB; otherwise the saved notes stay (a deleted `notes.md` becomes empty) |
+| `work/` | only folders and regular files with one link; at most 2,000 files, each at most 8 MiB, 32 MiB in all; otherwise the saved scratch space stays |
+| transcript | the first 64 MiB are stored; then a final line `{"type": "autoresearch", "subtype": "transcript_truncated", ...}` says how much was dropped |
+| the run's output in memory | read in pieces of at most 1 MiB; standard error kept up to 1 MiB |
+
+The verdict history therefore records rule texts of at most 4 KiB. The
+limits are `Limits` in [`proposers/layout.py`](proposers/layout.py).
 
 A run is `claude --tools Bash,Read,Edit,Write,Glob,Grep --disallowedTools
 WebSearch,WebFetch,Agent,Task,Skill,ToolSearch,mcp__* --strict-mcp-config

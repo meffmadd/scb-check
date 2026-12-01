@@ -49,8 +49,11 @@ from tempfile import TemporaryDirectory
 from typing import Any
 
 from autoresearch.proposers import layout as sandbox
+from autoresearch.proposers.layout import LIMITS
 from autoresearch.proposers.remote import TMP
 from autoresearch.proposers.remote import expected_listing
+from autoresearch.proposers.remote import extract
+from autoresearch.proposers.remote import limits_json
 from autoresearch.proposers.remote import listing_differences
 from autoresearch.proposers.remote import parse_listing
 from autoresearch.proposers.remote import program
@@ -64,6 +67,7 @@ from autoresearch.proposers.uploads import ProposerFiles
 from autoresearch.proposers.uploads import Sources
 from autoresearch.proposers.uploads import guard
 from autoresearch.proposers.uploads import stage
+from autoresearch.scorer.gates import FORMAT
 from autoresearch.scorer.store import write_bytes
 from autoresearch.scorer.store import write_json
 
@@ -72,7 +76,6 @@ BRIEF = Path(__file__).resolve().parent / "brief.md"
 EXIT_CAP = 3
 EXIT_LEAK = 4
 EXIT_LIMIT = 75
-_CANDIDATE = re.compile(r"[1-9][0-9]*")
 _LIMIT = re.compile(
     r"(usage|rate|session|weekly|5-hour|five-hour) limit|hit your limit"
     r"|limit (reached|will reset|resets)|out of (extra )?usage",
@@ -324,17 +327,24 @@ class _Steps:
     def run_proposer(self, proposer: str) -> _Run:
         guard = TokenGuard(self.increment.token)
         limited = leaked = web = False
+        stored = dropped = 0
         path = self.attempt / f"{proposer}.jsonl"
         with path.open("w", encoding="utf-8") as transcript:
 
             def on_line(line: str) -> None:
-                nonlocal limited, leaked, web
+                nonlocal limited, leaked, web, stored, dropped
                 limited = limited or is_limit_error(line)
                 web = web or uses_web(line)
                 leaked = leaked or guard.found(line.encode("utf-8"))
                 # The literal token never reaches the disk; the run is
                 # discarded anyway when any encoding of it appears.
-                transcript.write(guard.text(line))
+                text = guard.text(line)
+                size = len(text.encode("utf-8"))
+                if dropped or stored + size > LIMITS.transcript_bytes:
+                    dropped += size
+                    return
+                stored += size
+                transcript.write(text)
                 transcript.flush()
 
             status = self.backend.run(
@@ -348,6 +358,18 @@ class _Steps:
                 timeout=self.settings.run_minutes * 60,
                 on_line=on_line,
             )
+            if dropped:
+                transcript.write(
+                    json.dumps(
+                        {
+                            "type": "autoresearch",
+                            "subtype": "transcript_truncated",
+                            "limit_bytes": LIMITS.transcript_bytes,
+                            "dropped_bytes": dropped,
+                        }
+                    )
+                    + "\n"
+                )
         leaked = leaked or guard.found(path.read_bytes())
         stopped = self.stop(proposer)
         return _Run(
@@ -379,38 +401,40 @@ class _Steps:
 
     # -- collect ------------------------------------------------------------
 
-    def download(self, proposer: str, target: Path) -> Path:
-        """Download outbox, notes and scratch space; drop links; refuse the token."""
-        name = self.settings.sandbox(proposer)
-        target.mkdir(parents=True)
-        for path in (sandbox.OUTBOX, sandbox.NOTES, sandbox.WORK):
-            self.backend.download(name, path, target / path)
-        sanitize(target)
+    def download(self, proposer: str, target: Path) -> _Download:
+        """Fetch what the run left (see `fetch`); refuse the token."""
+        download = fetch(
+            self.backend,
+            self.settings.sandbox(proposer),
+            target,
+            self.settings.candidates_per_proposer,
+        )
         if TokenGuard(self.increment.token).files_with_token([target]):
             self.discard_attempt()
             raise TokenLeakError(
                 f"files downloaded from proposer {proposer} hold the token; "
                 "the increment and its transcripts were discarded"
             )
-        return target
+        return download
 
     def collect(
-        self, downloads: Mapping[str, Path], candidates: Path
+        self, downloads: Mapping[str, _Download], candidates: Path
     ) -> list[_Taken]:
-        """Take up to the configured number of candidates per proposer, by number."""
+        """The first numbered candidates of each proposer; over-limit ones get `format`."""
         candidates.mkdir()
         taken = []
-        for proposer, folder in downloads.items():
-            outbox = folder / sandbox.OUTBOX
+        for proposer, download in downloads.items():
             numbered = sorted(
-                (int(item.name), item)
-                for item in (outbox.iterdir() if outbox.is_dir() else ())
-                if item.is_dir() and _CANDIDATE.fullmatch(item.name)
+                (int(number), problem)
+                for number, problem in download.report["candidates"].items()
             )
-            for number, source in numbered[
-                : self.settings.candidates_per_proposer
-            ]:
+            for number, problem in numbered:
                 name = f"{proposer}-{number}"
+                if problem != "ok":
+                    self.increment.log(f"{name} not evaluated: {problem}")
+                    taken.append(_Taken(name, proposer, number, None, FORMAT))
+                    continue
+                source = download.folder / sandbox.OUTBOX / str(number)
                 copy_plain(source, candidates / name)
                 rule = source / "rule.yml"
                 taken.append(
@@ -429,7 +453,7 @@ class _Steps:
 
     def save(
         self,
-        downloads: Mapping[str, Path],
+        downloads: Mapping[str, _Download],
         taken: list[_Taken],
         outcome: RoundOutcome,
     ) -> None:
@@ -441,7 +465,7 @@ class _Steps:
                     "proposer": item.proposer,
                     "candidate": item.number,
                     "rule": item.rule,
-                    "verdict": outcome.verdicts[item.name],
+                    "verdict": item.verdict or outcome.verdicts[item.name],
                 },
                 sort_keys=True,
             )
@@ -450,20 +474,30 @@ class _Steps:
         ]
         old = history.read_bytes() if history.is_file() else b""
         write_bytes(history, old + "".join(lines).encode("utf-8"))
-        for proposer, folder in downloads.items():
+        for proposer, download in downloads.items():
             target = self.proposer_dir(proposer)
-            remove_tree(target)
-            target.mkdir(parents=True)
-            notes = folder / sandbox.NOTES
-            write_bytes(
-                target / sandbox.NOTES,
-                notes.read_bytes() if notes.is_file() else b"",
-            )
-            work = folder / sandbox.WORK
-            if work.is_dir():
-                copy_plain(work, target / sandbox.WORK)
+            target.mkdir(parents=True, exist_ok=True)
+            # Over the limits or irregular: the saved notes or scratch space
+            # stay. Deleted by the proposer: they are empty from now on.
+            notes = download.report["notes"]
+            if notes in {"ok", "missing"}:
+                source = download.folder / sandbox.NOTES
+                write_bytes(
+                    target / sandbox.NOTES,
+                    source.read_bytes() if notes == "ok" else b"",
+                )
             else:
-                (target / sandbox.WORK).mkdir()
+                self.increment.log(f"notes of {proposer} not taken: {notes}")
+            work = download.report["work"]
+            if work in {"ok", "missing"}:
+                remove_tree(target / sandbox.WORK)
+                source = download.folder / sandbox.WORK
+                if work == "ok" and source.is_dir():
+                    copy_plain(source, target / sandbox.WORK)
+                else:
+                    (target / sandbox.WORK).mkdir()
+            else:
+                self.increment.log(f"work/ of {proposer} not taken: {work}")
         transcripts = self.work / "transcripts" / f"increment-{self.number:04d}"
         shutil.copytree(self.attempt, transcripts)
         accepted = accepted_count(self.work / "evaluation")
@@ -497,7 +531,8 @@ class _Steps:
             "increments_without_acceptance": progress.increments_without_acceptance,
             "runs": {p: run.status for p, run in runs.items()},
             "verdicts": {
-                item.name: outcome.verdicts[item.name] for item in taken
+                item.name: item.verdict or outcome.verdicts[item.name]
+                for item in taken
             },
             "attempt": self.attempt,
         }
@@ -518,6 +553,45 @@ class _Taken:
     proposer: str
     number: int
     rule: str | None
+    verdict: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _Download:
+    folder: Path
+    report: dict[str, Any]
+
+
+def fetch(backend: Backend, name: str, target: Path, take: int) -> _Download:
+    """Pack, download and check what a run left in sandbox `name`.
+
+    Only one file comes down: the tar `remote.PACK` writes of the first
+    `take` numbered candidates, the notes and the scratch space within
+    `LIMITS`. Every member is checked again before it is written below
+    `target` (`remote.extract`); the packed file is then deleted.
+    """
+    report = json.loads(
+        _run_program(
+            backend,
+            name,
+            program(
+                "pack",
+                sandbox.WORKDIR,
+                sandbox.PACKED,
+                str(take),
+                limits_json(LIMITS),
+            ),
+        )
+    )
+    target.mkdir(parents=True)
+    packed = target.with_suffix(".tar")
+    if not backend.download(name, sandbox.PACKED, packed):
+        raise SandboxError(f"sandbox {name} has no {sandbox.PACKED}")
+    _run_program(
+        backend, name, program("remove", sandbox.WORKDIR, sandbox.PACKED)
+    )
+    extract(packed, target, LIMITS, take)
+    return _Download(folder=target, report=report)
 
 
 def sync_sandbox(backend: Backend, name: str, staged: Path) -> None:
@@ -619,18 +693,6 @@ def is_limit_error(line: str) -> bool:
     ).startswith("error")
     text = f"{message.get('result', '')} {message.get('subtype', '')}"
     return bool(failed and _LIMIT.search(text))
-
-
-def sanitize(root: Path) -> None:
-    """Keep only folders and regular files below `root`."""
-    for directory, folders, names in os.walk(root):
-        here = Path(directory)
-        for name in [*folders, *names]:
-            path = here / name
-            if path.is_symlink() or not (path.is_dir() or path.is_file()):
-                path.unlink()
-                if name in folders:
-                    folders.remove(name)
 
 
 def copy_plain(source: Path, target: Path) -> None:
