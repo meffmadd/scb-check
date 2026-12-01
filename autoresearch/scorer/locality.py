@@ -16,17 +16,20 @@ It passes when survival is at least `min_survival` and extra at most
 At level `file` the gate is not applied.
 
 **Level `function`.** A file's units are its outermost functions
-(decorators included; a method is its own unit, not its class), every other
-statement directly in the module or in a class body (comments included),
-every class header (decorators to the colon) and every whole class. A
-unit's fragment is the file with every line blanked except the unit's lines
-and the header lines of the classes around it, so line numbers stay the
-same. A match's unit is the outermost function holding it; outside any
-function, the statement or class header holding it; a match that covers a
-whole class gets the class. A match on a class header therefore never sees
-the class body, and a match spanning several statements of the module or of
-a class body (the whole module, a class body) has no unit and does not
-survive. Every unit of every file is scanned for the extra share.
+(decorators included; a method is its own unit, not its class) and, outside
+them, pieces that hold no function: every statement in the module or in a
+class body (comments included), every class header (decorators to the
+colon) and every class without a method. A statement that holds a function
+(a module-level `if`, `try` or `with` around definitions) is no unit: its
+header lines (`if ...:`, `else:`, `except ...:`) are units, and so are the
+statements of its blocks. A unit's fragment is the file with every line
+blanked except the unit's lines and the header lines of the classes around
+it, so line numbers stay the same. A match's unit is the outermost function
+holding it, else the smallest unit holding it. So no match can compare two
+functions and survive: a match that spans a function other than its own
+unit (a class with methods, a block of definitions, the whole module) has
+no unit. A match on a class header never sees the class body. Every unit of
+every file is scanned for the extra share.
 
 A content whose syntax tree has an error has no units: none of its matches
 survives and it adds no fragment, so a rule cannot pass by matching mostly
@@ -77,7 +80,7 @@ from autoresearch.scorer.store import write_json
 FUNCTION = "function"
 LINE = "line"
 # Bump when the fragments of a level change, so cached ones are not reused.
-FRAGMENT_FORMAT = 1
+FRAGMENT_FORMAT = 2
 _PARSER = Parser(Language(tree_sitter_python.language()))
 _FUNCTION = "function_definition"
 _CLASS = "class_definition"
@@ -91,10 +94,10 @@ type Match = tuple[str, int, int]
 class Unit:
     """One fragment of a content and the file lines it stands for.
 
-    `kind` is `function`, `statement`, `header`, `class` or `window`.
-    `first` and `last` bound the unit's own lines; `anchor` is the line of
-    the `class` keyword of a class unit (else `first`); a fragment line plus
-    `offset` is the file line; `fragment` names the fragment's bytes.
+    `kind` is `function`, `statement`, `header` or `window`. `first` and
+    `last` bound the unit's own lines; `anchor` is the line of the `class`
+    keyword of a class header (else `first`); a fragment line plus `offset`
+    is the file line; `fragment` names the fragment's bytes.
     """
 
     kind: str
@@ -198,19 +201,17 @@ def locate(units: FileUnits, match: Match, locality: Locality) -> int | None:
         for index, unit in enumerate(units.units)
         if unit.first <= first and last <= unit.last
     ]
-    for kinds in (("function",), ("statement", "header")):
-        if inner := [(i, u) for i, u in found if u.kind in kinds]:
-            return min(inner, key=lambda item: item[1].last - item[1].first)[0]
-    return next(
-        (
-            index
-            for index, unit in found
-            if unit.kind == "class"
-            and first <= unit.anchor
-            and last == unit.last
+    if function := [item for item in found if item[1].kind == "function"]:
+        return function[0][0]
+    # No other unit holds a function, so no unit lets a match compare two.
+    return min(
+        found,
+        key=lambda item: (
+            item[1].last - item[1].first,
+            item[1].kind == "header",
         ),
-        None,
-    )
+        default=(None, None),
+    )[0]
 
 
 def function_units(data: bytes) -> tuple[FileUnits, dict[str, bytes]]:
@@ -221,48 +222,81 @@ def function_units(data: bytes) -> tuple[FileUnits, dict[str, bytes]]:
     root = _PARSER.parse(text).root_node
     if root.has_error:
         return FileUnits(parsed=False, units=()), {}
-    lines = data.split(b"\n")
-    units: list[Unit] = []
-    fragments: dict[str, bytes] = {}
+    builder = _Units(data.split(b"\n"))
+    for function in _outermost_functions(root):
+        wrapper = _wrapper(function)
+        builder.add("function", _rows(wrapper), _enclosing_headers(wrapper))
+    builder.visit(root.named_children, frozenset())
+    units = sorted(
+        builder.units, key=lambda unit: (unit.first, unit.last, unit.kind)
+    )
+    return FileUnits(parsed=True, units=tuple(units)), builder.fragments
+
+
+class _Units:
+    """Collects the units of one content outside its functions."""
+
+    def __init__(self, lines: list[bytes]) -> None:
+        self.lines = lines
+        self.units: list[Unit] = []
+        self.fragments: dict[str, bytes] = {}
 
     def add(
+        self,
         kind: str,
         rows: tuple[int, int],
         headers: frozenset[int],
         anchor: int = 0,
     ) -> None:
+        """A unit of `rows`, masked in place with the class `headers` kept."""
         first, last = rows
         keep = headers | frozenset(range(first, last + 1))
         fragment = b"\n".join(
             line if number in keep else b""
-            for number, line in enumerate(lines[:last], start=1)
+            for number, line in enumerate(self.lines[:last], start=1)
         )
         digest = _digest(fragment)
-        fragments[digest] = fragment
-        units.append(Unit(kind, first, last, anchor or first, 0, digest))
+        self.fragments[digest] = fragment
+        self.units.append(Unit(kind, first, last, anchor or first, 0, digest))
 
-    for function in _outermost_functions(root):
-        wrapper = _wrapper(function)
-        add("function", _rows(wrapper), _enclosing_headers(wrapper))
-
-    def visit(children: list[Node], headers: frozenset[int]) -> None:
+    def visit(self, children: list[Node], headers: frozenset[int]) -> None:
+        """Statements of the module, a class body or a block."""
         for node in children:
             inner = _definition(node)
             if inner.type == _FUNCTION:
                 continue
             if inner.type == _CLASS:
-                own = _header_rows(node, inner)
-                add("header", (min(own), max(own)), headers)
-                add("class", _rows(node), headers, inner.start_point.row + 1)
-                body = inner.child_by_field_name("body")
-                if body is not None:
-                    visit(body.named_children, headers | own)
+                self.klass(node, inner, headers)
+            elif _holds_function(node):
+                self.compound(node, headers)
             else:
-                add("statement", _rows(node), headers)
+                self.add("statement", _rows(node), headers)
 
-    visit(root.named_children, frozenset())
-    units.sort(key=lambda unit: (unit.first, unit.last, unit.kind))
-    return FileUnits(parsed=True, units=tuple(units)), fragments
+    def klass(self, node: Node, inner: Node, headers: frozenset[int]) -> None:
+        """A class: its header, itself if it has no method, its body."""
+        own = _header_rows(node, inner)
+        self.add(
+            "header", (min(own), max(own)), headers, inner.start_point.row + 1
+        )
+        if not _holds_function(inner):
+            self.add("statement", _rows(node), headers)
+        body = inner.child_by_field_name("body")
+        if body is not None:
+            self.visit(body.named_children, headers | own)
+
+    def compound(self, node: Node, headers: frozenset[int]) -> None:
+        """A statement holding functions: its header lines and its blocks."""
+        blocks = [child for child in node.children if child.type == "block"]
+        first = node.start_point.row + 1
+        last = blocks[0].start_point.row if blocks else first
+        self.add("header", (first, max(first, last)), headers)
+        for child in node.named_children:
+            if child.type == "block":
+                self.visit(child.named_children, headers)
+            elif child.type == "comment":
+                self.add("statement", _rows(child), headers)
+            elif any(part.type == "block" for part in child.children):
+                self.compound(child, headers)
 
 
 def line_units(
@@ -387,6 +421,17 @@ def _outermost_functions(root: Node) -> Iterator[Node]:
             yield node
         else:
             stack.extend(node.children)
+
+
+def _holds_function(node: Node) -> bool:
+    """Whether a function definition lies anywhere inside `node`."""
+    stack = list(node.children)
+    while stack:
+        child = stack.pop()
+        if child.type == _FUNCTION:
+            return True
+        stack.extend(child.children)
+    return False
 
 
 def _wrapper(node: Node) -> Node:

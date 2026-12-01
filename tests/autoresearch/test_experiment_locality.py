@@ -539,3 +539,160 @@ def test_both_families_fail_locality_and_a_plain_rule_is_accepted(
     }
     assert gates["late"]["locality"]["level"] == level
     assert gates["late"]["novelty"]["pass"] is True
+
+
+# -- review findings (#42, second round) --------------------------------------
+
+
+def _measure(
+    store_of: Callable[..., Corpus],
+    tmp_path: Path,
+    rule: str,
+    locality: Locality,
+    **files: str,
+) -> dict[str, Any]:
+    corpus = store_of(**files)
+    path = tmp_path / "rule.yml"
+    path.write_text(rule.lstrip(), encoding="utf-8")
+    return measure_locality(corpus, path, locality)
+
+
+CLASS_COPY = r"""
+id: auto-class-copied-literal
+language: python
+severity: info
+message: A literal copied between two methods of a class.
+rule:
+  kind: class_definition
+  has:
+    field: body
+    has:
+      kind: function_definition
+      has: {stopBy: end, kind: string, pattern: $S, regex: "^.{10,}$"}
+      precedes:
+        stopBy: end
+        kind: function_definition
+        has: {stopBy: end, pattern: $S}
+"""
+
+CLASS_SIZE = """
+id: auto-big-class
+language: python
+severity: info
+message: A class with four or more members.
+rule:
+  kind: class_definition
+  has: {field: body, has: {nthChild: 4}}
+"""
+
+IF_COPY = r"""
+id: auto-if-copied-literal
+language: python
+severity: info
+message: A literal copied between two functions of one block.
+rule:
+  kind: if_statement
+  has:
+    stopBy: end
+    kind: function_definition
+    has: {stopBy: end, kind: string, pattern: $S, regex: "^.{10,}$"}
+    precedes:
+      stopBy: end
+      kind: function_definition
+      has: {stopBy: end, pattern: $S}
+"""
+
+TWO_METHODS = """class A:
+    def one(self):
+        return "shared long literal"
+
+    def two(self):
+        return "shared long literal"
+"""
+
+BIG_CLASS = "class Big:\n" + "".join(
+    f"    def m{i}(self):\n        return {i}\n\n" for i in range(5)
+)
+
+GUARDED_FUNCTIONS = """import sys
+
+if sys.platform == "win32":
+    def one():
+        return "shared long literal"
+
+    def two():
+        return "shared long literal"
+"""
+
+
+@pytest.mark.parametrize(
+    ("rule", "code"),
+    [
+        (CLASS_COPY, TWO_METHODS),
+        (CLASS_SIZE, BIG_CLASS),
+        (IF_COPY, GUARDED_FUNCTIONS),
+    ],
+    ids=["class-copy", "class-size", "if-copy"],
+)
+def test_a_match_holding_functions_has_no_unit_at_function(
+    store_of: Callable[..., Corpus], tmp_path: Path, rule: str, code: str
+) -> None:
+    """A whole class or block that holds functions cannot compare them and pass."""
+    result = _measure(store_of, tmp_path, rule, FUNCTION, app=code)
+
+    assert (result["matches"], result["survived"]) == (1, 0)
+    assert result["pass"] is False
+
+
+def test_honest_matches_survive_wherever_they_sit(
+    store_of: Callable[..., Corpus], tmp_path: Path
+) -> None:
+    """Module, class body, nested function, lambda, decorator, guarded defs."""
+    code = """import sys
+
+FLAG = X == None
+
+
+class C:
+    ATTR = Y == None
+
+    def m(self):
+        def inner(z):
+            return z == None
+        return inner
+
+
+f = lambda q: q == None
+
+
+@decorate(a == None)
+def g():
+    pass
+
+
+try:
+    from fast import helper
+except ImportError:
+    def helper(x):
+        return x == None
+
+if sys.platform == "win32":
+    def path(x):
+        return x == None
+else:
+    def path(x):
+        return x == None
+
+if True:
+    class K:
+        def m(self, x):
+            return x == None
+"""
+    for locality in (FUNCTION, LINE):
+        result = _measure(store_of, tmp_path, PLAIN, locality, app=code)
+
+        assert (result["matches"], result["survived"], result["extra"]) == (
+            9,
+            9,
+            0,
+        ), locality.level
