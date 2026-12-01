@@ -1221,3 +1221,33 @@ def test_a_lone_carriage_return_inside_a_token_leaves_the_content_usable(
 
     assert (result["matches"], result["survived"], result["extra"]) == (2, 2, 0)
     assert result["unusable_contents"] == 0
+
+
+ASSIGNMENT = """
+id: auto-assignment
+language: python
+severity: info
+message: An assignment.
+rule:
+  kind: assignment
+"""
+
+MATCH_HOLDING_A_FUNCTION = """match command:
+    case "a":
+        def handle():
+            return 1
+        first = command == None
+    case _:
+        other = command == None
+"""
+
+
+def test_a_case_without_a_function_is_cut_like_a_block(
+    store_of: Callable[..., Corpus], tmp_path: Path
+) -> None:
+    """Its header and its statements are units: nothing misparses."""
+    result = _measure(
+        store_of, tmp_path, ASSIGNMENT, FUNCTION, app=MATCH_HOLDING_A_FUNCTION
+    )
+
+    assert (result["matches"], result["survived"], result["extra"]) == (2, 2, 0)

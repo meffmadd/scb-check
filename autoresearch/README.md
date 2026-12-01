@@ -341,7 +341,7 @@ round's verdict file shows each candidate's survival and extra shares.
 | Level | Fragment of a match | Scanned for the extra share |
 |---|---|---|
 | `file` | none: the gate is not applied and not listed | – |
-| `function` | its unit: the outermost function holding it (decorators included; a method is its own unit, not its class); else the smallest piece holding it that holds no function: a statement in the module or a class body (comments included), a class without methods, or a class header (decorators to the colon), wherever the class sits. A statement that holds functions (a module-level `if`, `try` or `with` around definitions) is no unit; its header lines (`if ...:`, `else:`, `except ...:`) and the statements of its blocks are. The fragment is the file with every line blanked except the unit's lines and the header lines (`class X(...):`) of the classes around it, so line numbers stay the same. So a match that spans a function other than its own unit (a class with methods, a block of definitions, the whole module) has no unit and does not survive, and a match on a class header never sees the class body | every unit of every file. A header unit's fragment is a class (or block) cut down to its header; a match of that cut node itself (it starts where the class, its decorators or the block statement start, and ends with the header) is the gate's artefact and does not count as extra |
+| `function` | its unit: the outermost function holding it (decorators included; a method is its own unit, not its class); else the smallest piece holding it that holds no function: a statement in the module or a class body (comments included), a class without methods, or a class header (decorators to the colon), wherever the class sits. A statement that holds functions (a module-level `if`, `try` or `with` around definitions) is no unit; its header lines (`if ...:`, `else:`, `except ...:`) and the statements of its blocks are, and so are those of every `case` of a `match` that holds functions. The fragment is the file with every line blanked except the unit's lines and the header lines (`class X(...):`) of the classes around it, so line numbers stay the same. So a match that spans a function other than its own unit (a class with methods, a block of definitions, the whole module) has no unit and does not survive, and a match on a class header never sees the class body | every unit of every file. A header unit's fragment is a class (or block) cut down to its header; a match of that cut node itself (it starts where the class, its decorators or the block statement start, and ends with the header) is the gate's artefact and does not count as extra |
 | `line` | its own lines, with their common indentation removed so that an indented statement parses; fragment lines map back to file lines. A match longer than `max_match_lines` (1) does not survive | every window of 1 to `max_match_lines` lines of every file that starts and ends on a non-blank line and holds no line of a string spanning several lines (docstring lines are text; a line that opens such a string after code, like an assignment, stays a code line; comment lines are windows). So code on a later line of such a string has no window: after its closing quotes (`""", x == None)`, `"""; print(x)`) or in an f-string's `{...}` on an inner line. Its matches are lost (they count against the rule) and it adds no extra |
 
 - **Contents the gate cannot cut.** A content that ast-grep does not read
@@ -356,6 +356,14 @@ round's verdict file shows each candidate's survival and extra shares.
   comment or string changes nothing: ast-grep and the gate both count line
   feeds, so such a content is cut like any other. The
   ledger records `unusable_contents` and `unusable_matches`.
+- **Clause headers at level `function`.** The header of a clause of a
+  module-level block around definitions is cut alone, so a rule that needs
+  the clause node itself loses its match there:
+  `kind: identifier, regex: ^Exception$, inside: except_clause` on
+  `except (ImportError, Exception):` (1 match, none survives), or a string
+  in a `case` pattern. Conditions in `if`, `elif`, `while`, `for` and
+  `with` headers still match. Blocks without functions are whole units and
+  keep their clauses.
 - **Lone clauses at level `line`.** Cut out alone, a one-line `elif`,
   `else` or `except` clause, or a line from the middle of a multi-line
   expression, parses into error nodes or into a different statement. A

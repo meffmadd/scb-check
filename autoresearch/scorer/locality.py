@@ -22,7 +22,8 @@ class body (comments included), every class header (decorators to the
 colon, wherever the class sits) and every class without a method. A
 statement that holds a function (a module-level `if`, `try` or `with`
 around definitions) is no unit: its header lines (`if ...:`, `else:`,
-`except ...:`) are units, and so are the statements of its blocks; one
+`except ...:`, each `case ...:` of a `match`) are units, and so are the
+statements of its blocks; one
 that holds classes but no function is a unit, and its parts are too. A unit's fragment is the file with every line
 blanked except the unit's lines and the header lines of the classes around
 it, so line numbers stay the same. A match's unit is the outermost function
@@ -89,7 +90,7 @@ from autoresearch.scorer.store import write_json
 FUNCTION = "function"
 LINE = "line"
 # Bump when the fragments of a level change, so cached ones are not reused.
-FRAGMENT_FORMAT = 9
+FRAGMENT_FORMAT = 10
 _PARSER = Parser(Language(tree_sitter_python.language()))
 # The packages whose versions key the fragment cache.
 _CUTTERS = ("tree-sitter", "tree-sitter-python", "ast-grep-cli")
@@ -320,7 +321,9 @@ class _Units:
                 continue
             if inner.type == _CLASS:
                 self.klass(node, inner, headers)
-            elif _holds(node, _FUNCTION):
+            elif _holds(node, _FUNCTION) or node.type == "case_clause":
+                # A `case` clause cut out alone misparses: cut it like a
+                # block statement, into its header and its statements.
                 self.compound(node, headers)
             elif _holds(node, _CLASS):
                 # A block of classes stays a unit, and the classes in it get
