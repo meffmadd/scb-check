@@ -235,16 +235,31 @@ _PASSAGES = {
 }
 
 
+# Two sentences #41 added to `brief.md`, approved for level `file` only: the
+# level briefs are the brief without them (the brief of 767dc1e).
+_FILE_LEVEL_ONLY = (
+    " A rule may not depend on how large the file is or on how far down the "
+    "file the code sits.",
+    " A new rule that reuses the mechanism of an accepted rule with a "
+    "different pattern adds little. Look for a different kind of problem "
+    "instead.",
+)
+
+
 @pytest.mark.parametrize("level", ["function", "line"])
 def test_a_level_brief_is_the_brief_with_its_passages(level: str) -> None:
     """A level's brief is `brief.md` with exactly the issue's passages.
 
-    A sentence ends "What we are looking for"; `locality` is gate 2 and the
+    `brief.md` loses the two sentences approved for level `file` only. Then
+    a sentence ends "What we are looking for"; `locality` is gate 2 and the
     later gates move down; a sentence joins the consequences; proposers are
     told every failed gate; preflight's list gains the locality check.
     """
     looking, gate, consequence, preflight = _PASSAGES[level]
     expected = BRIEF.read_text("utf-8")
+    for sentence in _FILE_LEVEL_ONLY:
+        assert expected.count(sentence) == 1, sentence
+        expected = expected.replace(sentence, "")
     for old, new in (
         (_LOOKING_END, f"{_LOOKING_END} {looking}"),
         ("5. `trend`", "6. `trend`"),

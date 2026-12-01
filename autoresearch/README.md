@@ -404,7 +404,11 @@ uv run python -m autoresearch.proposers increment --settings autoresearch/config
 - Proposers get the brief of the level: [`brief.md`](proposers/brief.md) at
   level `file`, [`brief.function.md`](proposers/brief.function.md) and
   [`brief.line.md`](proposers/brief.line.md) otherwise. Each is `brief.md`
-  with five changes: a sentence ending "What we are looking for",
+  without the two sentences #41 added for level `file` only ("A rule may
+  not depend on how large the file is or on how far down the file the code
+  sits." and "A new rule that reuses the mechanism of an accepted rule with
+  a different pattern adds little. Look for a different kind of problem
+  instead."), with five changes: a sentence ending "What we are looking for",
   `locality` as gate 2, a sentence in "Consequences worth thinking about",
   "You are told `accepted` or the names of all gates that failed", and the
   locality check added to preflight's list. A test pins the passages and
