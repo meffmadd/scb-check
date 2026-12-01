@@ -20,6 +20,7 @@ from autoresearch.scorer.ledger import Ledger
 from autoresearch.scorer.roles import ROLES
 from autoresearch.scorer.roles import DataLayout
 from autoresearch.scorer.rounds import run_round
+from autoresearch.scorer.settings import settings_record
 from autoresearch.scorer.state import ExperimentState
 from autoresearch.scorer.state import StateBusyError
 from autoresearch.scorer.store import StoreError
@@ -561,3 +562,101 @@ def test_a_candidate_with_a_symbolic_link_is_rejected_as_format(
 
     assert result["verdicts"] == {"linked": "format"}
     assert not run.state.rules_dir.exists()
+
+
+# What the code at 767dc1e (before the locality gate) writes at level `file`,
+# fixed by running that commit's round on this module's experiment. Level
+# `file` must keep writing exactly these shapes, so the old code can read a
+# state the new code continued.
+_COMMON_767DC1E = {
+    "config_sha256",
+    "kind",
+    "round",
+    "seed",
+    "split_sha256",
+    "stores_sha256",
+    "time",
+}
+_RECORDS_767DC1E = {
+    "evaluation": _COMMON_767DC1E
+    | {
+        "candidates",
+        "digest",
+        "digests",
+        "gates",
+        "order",
+        "rule_id",
+        "verdict",
+    },
+    "format": _COMMON_767DC1E
+    | {"candidates", "digest", "final", "problems", "verdict"},
+    "round": _COMMON_767DC1E
+    | {"accepted_total", "answered_from_ledger", "evaluated_total", "verdicts"},
+}
+_GATES_767DC1E = {
+    "clean-ratio": {
+        "clean_lines",
+        "clean_rate",
+        "clean_rates",
+        "pass",
+        "ratio",
+        "validation_rate",
+    },
+    "novelty": {"flagged_lines", "novel_lines", "pass", "share"},
+    "support": {"pass", "series_fired"},
+    "trend": {
+        "interval_confidence",
+        "interval_high",
+        "interval_low",
+        "mean_tau",
+        "pass",
+        "resamples",
+        "series_fired",
+        "share_positive",
+    },
+}
+_SETTINGS_767DC1E = {
+    "clean_ratio",
+    "final_clean_ratio",
+    "final_confidence",
+    "final_reported_confidence",
+    "max_rule_lines",
+    "min_negative",
+    "min_positive",
+    "min_series",
+    "novelty_share",
+    "resamples",
+    "seed",
+    "sha256",
+    "trend_share",
+}
+
+
+def test_level_file_writes_what_the_code_before_the_gate_wrote(
+    run: Run,
+) -> None:
+    """Ledger, verdict file, result and settings record keep 767dc1e's shapes."""
+    run.add("good", "auto-good")
+    run.add("fall", "auto-falling")
+    run.add("bad", "auto-x", negatives=1)
+
+    result = run.round()
+
+    for record in run.state.ledger.records():
+        assert set(record) == _RECORDS_767DC1E[record["kind"]]
+        if record["kind"] == "evaluation":
+            gates = {
+                gate: set(values) for gate, values in record["gates"].items()
+            }
+            assert gates == _GATES_767DC1E
+    assert json.loads(Path(result["verdict_file"]).read_text("utf-8")) == [
+        {"candidate": "bad", "verdict": "format"},
+        {"candidate": "fall", "verdict": "trend"},
+        {"candidate": "good", "verdict": ACCEPTED},
+    ]
+    assert result["verdicts"] == {
+        "bad": "format",
+        "fall": "trend",
+        "good": ACCEPTED,
+    }
+    assert set(settings_record(run.experiment.settings)) == _SETTINGS_767DC1E

@@ -134,7 +134,8 @@ _WEB_BLOCKS = frozenset(
     {"server_tool_use", "web_search_tool_result", "web_fetch_tool_result"}
 )
 PREPARE = ("preflight", "--prepare")
-# Saved run records from before the locality gate hold no level: `file`.
+# Only run records of levels `function` and `line` hold the level; a record
+# without it (all records before the locality gate) is level `file`.
 LEVEL_KEY = "locality_level"
 
 
@@ -836,14 +837,11 @@ def _check_run_record(
         **json.loads((current / "run.json").read_text("utf-8")),
     }
     record = {LEVEL_KEY: "file", **record}
-    if saved[LEVEL_KEY] != record[LEVEL_KEY] or saved.get(
-        "scorer_config_sha256"
-    ) != record.get("scorer_config_sha256"):
+    if saved[LEVEL_KEY] != record[LEVEL_KEY]:
         raise RunRecordError(
             f"this state was started at locality level {saved[LEVEL_KEY]!r} "
-            "with other scorer settings than --settings, which give level "
-            f"{record[LEVEL_KEY]!r}; pass the settings the state was started "
-            "with, or another --state"
+            f"and --settings give level {record[LEVEL_KEY]!r}; pass the "
+            "settings the state was started with, or another --state"
         )
     differ = sorted(
         key for key in {*saved, *record} if saved.get(key) != record.get(key)

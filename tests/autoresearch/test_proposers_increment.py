@@ -758,7 +758,7 @@ def test_the_run_record_holds_the_level_and_its_brief() -> None:
     for level, settings in {"file": DEFAULT_CONFIG, **PRESETS}.items():
         record = _record(settings)
 
-        assert record[LEVEL_KEY] == level
+        assert record.get(LEVEL_KEY, "file") == level
         assert (
             record["brief_sha256"]
             == hashlib.sha256(BRIEFS[level].read_bytes()).hexdigest()
@@ -784,19 +784,80 @@ def test_an_increment_with_another_levels_settings_is_refused(
     assert world.evaluator.calls == 1
 
 
-def test_a_state_recorded_without_a_level_continues_with_config_toml(
-    world: World,
+# The run record 767dc1e wrote for the unrestricted experiment, with the
+# proposers.toml of that commit (image tag 1), config.toml and brief.md.
+_RECORD_767DC1E = {
+    "image": "autoresearch-proposer:1",
+    "image_id": "sha256:fake",
+    "claude_code_version": "2.1.330",
+    "scb_check_commit": "4934434855a9344536940f2f1213de90d4e4b2d8",
+    "model": "claude-opus-5-5",
+    "effort": "high",
+    "proposers_config_sha256": "e0d8afa671763ed703c8d812d1811adef88ec0e9fb945d120f81f7a021a03daf",
+    "scorer_config_sha256": "5e53606d3d1fe469c4c56594a9bf46707442bcea0de83d9735351f94497a223e",
+    "split_sha256": hashlib.sha256(DEFAULT_SPLIT_FILE.read_bytes()).hexdigest(),
+    "brief_sha256": "3bb56d26c6250d0766a7de64da89cb4e919c2cdfd34f28925946897e00ce5ffa",
+    "evaluation_ledger": "evaluation/ledger.jsonl",
+}
+
+
+def test_the_unrestricted_state_continues_and_keeps_767dc1e_s_run_record(
+    world: World, tmp_path: Path
 ) -> None:
-    """A run record written before the locality gate is a level-file record."""
-    record = _record(DEFAULT_CONFIG)
-    old = {key: value for key, value in record.items() if key != LEVEL_KEY}
-    run_increment(world.increment(run_record=old))
+    """With 767dc1e's proposers.toml the record is the old one, byte for byte.
+
+    So the state continues, and the code at 767dc1e can still continue it.
+    """
+    old_proposers = tmp_path / "proposers-v1.toml"
+    old_proposers.write_bytes(
+        subprocess.run(
+            ["git", "show", "767dc1e:autoresearch/proposers.toml"],  # noqa: S607 - git from PATH
+            capture_output=True,
+            check=True,
+            env=host_environment(),
+        ).stdout
+    )
+    record = run_record(
+        load_proposer_settings(old_proposers),
+        load_settings(DEFAULT_CONFIG),
+        DEFAULT_SPLIT_FILE,
+        "sha256:fake",
+    )
+    assert record == _RECORD_767DC1E
+    state = world.root / "state"
+    run_increment(world.increment(run_record=_RECORD_767DC1E))
 
     run_increment(world.increment(run_record=record))
 
     assert world.evaluator.calls == 2
+    saved = json.loads((_saved(world) / "run.json").read_text("utf-8"))
+    assert saved == _RECORD_767DC1E
     with pytest.raises(RunRecordError, match="'function'"):
-        run_increment(world.increment(run_record=_record(PRESETS["function"])))
+        run_increment(
+            world.increment(
+                state=state, run_record=_record(PRESETS["function"])
+            )
+        )
+
+
+def test_other_thresholds_at_the_same_level_are_refused_without_a_level_message(
+    world: World, tmp_path: Path
+) -> None:
+    """Changed thresholds name the changed digest, not a change of level."""
+    changed = tmp_path / "config.function.toml"
+    changed.write_text(
+        PRESETS["function"]
+        .read_text("utf-8")
+        .replace("min_survival = 0.95", "min_survival = 0.9"),
+        "utf-8",
+    )
+    run_increment(world.increment(run_record=_record(PRESETS["function"])))
+
+    with pytest.raises(RunRecordError) as refused:
+        run_increment(world.increment(run_record=_record(changed)))
+
+    assert "scorer_config_sha256" in str(refused.value)
+    assert "locality level" not in str(refused.value)
 
 
 def test_every_sync_prepares_preflight_with_the_experiments_settings(

@@ -182,11 +182,16 @@ def _check(path: Path, settings: Settings) -> None:
 
 
 def settings_record(settings: Settings) -> dict[str, object]:
-    """The settings as a JSON-ready mapping, for reports."""
+    """The settings as a JSON-ready mapping, for reports.
+
+    At level `file` it holds exactly the keys it held before the locality
+    gate, so reports written then and now compare.
+    """
     record: dict[str, object] = {
-        field.name: getattr(settings, field.name) for field in fields(settings)
+        field.name: getattr(settings, field.name)
+        for field in fields(settings)
+        if field.name != "locality"
     }
-    record["locality"] = (
-        None if settings.locality is None else asdict(settings.locality)
-    )
+    if settings.locality is not None:
+        record["locality"] = asdict(settings.locality)
     return record

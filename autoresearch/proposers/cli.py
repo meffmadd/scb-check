@@ -287,8 +287,11 @@ def run_record(
 ) -> dict[str, str]:
     """What a run depends on; an increment refuses a state recorded otherwise.
 
-    The brief is the one of the settings' locality level.
+    The brief is the one of the settings' locality level. At level `file`
+    the record has exactly the keys it had before the locality gate, so the
+    code of that time can still continue a state the new code continued.
     """
+    level = {} if scorer.level == "file" else {LEVEL_KEY: scorer.level}
     return {
         "image": settings.image_tag,
         "image_id": image_id,
@@ -299,7 +302,7 @@ def run_record(
         "proposers_config_sha256": settings.sha256,
         "scorer_config_sha256": scorer.sha256,
         "split_sha256": hashlib.sha256(splits.read_bytes()).hexdigest(),
-        LEVEL_KEY: scorer.level,
+        **level,
         "brief_sha256": hashlib.sha256(
             BRIEFS[scorer.level].read_bytes()
         ).hexdigest(),
