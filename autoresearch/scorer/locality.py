@@ -30,8 +30,10 @@ it, so line numbers stay the same. A match's unit is the outermost function
 holding it, else the smallest unit holding it. So no match can compare two
 functions and survive: a match that spans a function other than its own
 unit (a class with methods, a block of definitions, the whole module) has
-no unit. A match on a class header never sees the class body. Every unit of
-every file is scanned for the extra share.
+no unit. A match on the header of a class outside any function never sees
+the class body; a class defined inside a function has no header unit, its
+unit is the function, body included. Every unit of every file is scanned
+for the extra share.
 
 A content that ast-grep does not read whole has no units at either level:
 one that is not valid UTF-8 (ast-grep skips it; scb-check keeps it, read

@@ -1251,3 +1251,14 @@ def test_a_case_without_a_function_is_cut_like_a_block(
     )
 
     assert (result["matches"], result["survived"], result["extra"]) == (2, 2, 0)
+
+
+def test_a_class_inside_a_function_is_seen_whole_from_its_name(
+    store_of: Callable[..., Corpus], tmp_path: Path
+) -> None:
+    """Its unit is the function, so its name sees its body."""
+    code = "def build():\n    class Big:\n        a = 1\n        b = 2\n        c = 3\n\n    return Big\n"
+
+    result = _measure(store_of, tmp_path, BIG_CLASS_NAME, FUNCTION, app=code)
+
+    assert (result["matches"], result["survived"], result["extra"]) == (1, 1, 0)
