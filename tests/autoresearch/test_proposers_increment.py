@@ -22,15 +22,18 @@ from proposer_support import tree_digest
 from proposer_support import write_candidate
 from proposer_support import writes
 from typer.testing import CliRunner
+from typer.testing import Result
 
 from autoresearch.proposers.cli import app
 from autoresearch.proposers.cli import delete_sandboxes
 from autoresearch.proposers.cli import run_increments
+from autoresearch.proposers.increment import BRIEF_CHANGES
 from autoresearch.proposers.increment import EXIT_CAP
 from autoresearch.proposers.increment import EXIT_LIMIT
 from autoresearch.proposers.increment import EXIT_RUNS_FAILED
 from autoresearch.proposers.increment import CapReachedError
 from autoresearch.proposers.increment import CorruptStateError
+from autoresearch.proposers.increment import Increment
 from autoresearch.proposers.increment import LimitReachedError
 from autoresearch.proposers.increment import RunRecordError
 from autoresearch.proposers.increment import SavedState
@@ -494,6 +497,240 @@ def test_a_changed_run_record_is_refused(world: World) -> None:
                 run_record={"image_id": "sha256:other", "model": "m"}
             )
         )
+
+
+_OLD_BRIEF = {"image_id": "sha256:fake", "model": "m", "brief_sha256": "old"}
+_NEW_BRIEF = {**_OLD_BRIEF, "brief_sha256": "new"}
+
+
+def _brief_changes(world: World) -> list[dict[str, object]]:
+    path = _saved(world) / BRIEF_CHANGES
+    if not path.is_file():
+        return []
+    return [json.loads(line) for line in path.read_text("utf-8").splitlines()]
+
+
+def _recorded_brief(world: World) -> object:
+    return json.loads((_saved(world) / "run.json").read_text("utf-8"))[
+        "brief_sha256"
+    ]
+
+
+def test_a_changed_brief_is_refused_with_a_message_naming_the_option(
+    world: World,
+) -> None:
+    """A changed brief is refused without the option; the message names it."""
+    run_increment(world.increment(run_record=_OLD_BRIEF))
+    before = tree_digest(world.root / "state" / "current")
+
+    with pytest.raises(RunRecordError, match="--accept-new-brief"):
+        run_increment(world.increment(run_record=_NEW_BRIEF))
+
+    assert tree_digest(world.root / "state" / "current") == before
+
+
+def test_with_the_option_a_changed_brief_continues_the_state_and_is_recorded(
+    world: World,
+) -> None:
+    """With the option, a changed brief continues the state and is recorded."""
+    world.evaluator.verdicts = {"auto-a": "accepted"}
+    world.sandboxes.proposers = {"p1": writes("auto-a", notes="p1 notes")}
+    run_increment(world.increment(run_record=_OLD_BRIEF))
+    world.sandboxes.proposers = {"p1": writes("auto-b")}
+
+    result = run_increment(
+        world.increment(run_record=_NEW_BRIEF, accept_new_brief=True)
+    )
+
+    saved = _saved(world)
+    assert result["increment"] == 2
+    assert [r["increment"] for r in _history(world)] == [1, 2]
+    assert (saved / "evaluation" / "rules" / "auto-a" / "rule.yml").is_file()
+    assert (saved / "proposers" / "p1" / "notes.md").read_text() == "p1 notes"
+    assert _recorded_brief(world) == "new"
+    [change] = _brief_changes(world)
+    assert {k: v for k, v in change.items() if k != "time"} == {
+        "increment": 2,
+        "old_brief_sha256": "old",
+        "new_brief_sha256": "new",
+    }
+    assert str(change["time"]).endswith("+00:00")
+    manifest = json.loads((saved / "manifest.json").read_text("utf-8"))
+    assert BRIEF_CHANGES in manifest
+    assert validate_generation(saved) == []
+
+    # Later increments keep the record, as history; the new brief is the
+    # recorded one, so they need no option.
+    run_increment(world.increment(run_record=_NEW_BRIEF))
+
+    assert _brief_changes(world) == [change]
+    assert validate_generation(_saved(world)) == []
+
+
+@pytest.mark.parametrize("brief", ["old", "new"])
+@pytest.mark.parametrize(
+    "other", [{"model": "other"}, {"image_id": "sha256:other"}, {"split": "x"}]
+)
+def test_with_the_option_any_other_difference_is_still_refused(
+    world: World, brief: str, other: dict[str, str]
+) -> None:
+    """With the option, any difference besides the brief is still refused."""
+    run_increment(world.increment(run_record=_OLD_BRIEF))
+    before = tree_digest(world.root / "state" / "current")
+    record = {**_OLD_BRIEF, "brief_sha256": brief, **other}
+
+    with pytest.raises(RunRecordError, match=next(iter(other))):
+        run_increment(
+            world.increment(run_record=record, accept_new_brief=True)
+        )
+
+    assert tree_digest(world.root / "state" / "current") == before
+
+
+def test_a_state_whose_brief_never_changed_is_written_as_without_the_option(
+    world: World,
+) -> None:
+    """A state whose brief never changed gets no new file and no new key."""
+    for state, accept in (("plain", False), ("option", True)):
+        for rule in ("auto-a", "auto-b"):
+            world.sandboxes.proposers = {"p1": writes(rule, notes=rule)}
+            run_increment(
+                world.increment(
+                    state=world.root / state,
+                    run_record=_OLD_BRIEF,
+                    accept_new_brief=accept,
+                )
+            )
+    plain = SavedState(world.root / "plain").current()
+    option = SavedState(world.root / "option").current()
+    assert plain is not None
+    assert option is not None
+
+    assert tree_digest(option) == tree_digest(plain)
+    assert sorted(p.name for p in plain.iterdir()) == [
+        "evaluation",
+        "history.jsonl",
+        "manifest.json",
+        "progress.json",
+        "proposers",
+        "run.json",
+        "transcripts",
+    ]
+    assert json.loads((plain / "run.json").read_text("utf-8")) == _OLD_BRIEF
+    assert sorted(json.loads((plain / "progress.json").read_text("utf-8"))) == [
+        "accepted_total",
+        "evaluated_total",
+        "increments",
+        "increments_without_acceptance",
+    ]
+
+
+def _leaks_the_token(world: World, options: dict[str, object]) -> None:  # noqa: ARG001
+    def leaky(workdir: Path, token: str, emit: Callable[[str], None]) -> int:  # noqa: ARG001
+        (workdir / "notes.md").write_text(token)
+        return 0
+
+    world.sandboxes.proposers = {"p1": leaky}
+
+
+def _hits_the_limit(world: World, options: dict[str, object]) -> None:  # noqa: ARG001
+    def limited(workdir: Path, token: str, emit: Callable[[str], None]) -> int:  # noqa: ARG001
+        emit("Claude AI usage limit reached|1764600000\n")
+        return 1
+
+    world.sandboxes.proposers = {"p1": limited}
+
+
+def _fails_every_run(world: World, options: dict[str, object]) -> None:  # noqa: ARG001
+    def broken(workdir: Path, token: str, emit: Callable[[str], None]) -> int:  # noqa: ARG001
+        return 1
+
+    world.sandboxes.proposers = dict.fromkeys(("p1", "p2", "p3"), broken)
+
+
+def _is_interrupted(world: World, options: dict[str, object]) -> None:  # noqa: ARG001
+    world.evaluator.failure = KeyboardInterrupt()
+
+
+def _fails_evaluation(world: World, options: dict[str, object]) -> None:  # noqa: ARG001
+    world.evaluator.failure = SandboxError("evaluation failed")
+
+
+def _reaches_the_cap(world: World, options: dict[str, object]) -> None:  # noqa: ARG001
+    options["cap"] = 1
+
+
+@pytest.mark.parametrize(
+    ("spoil", "expected"),
+    [
+        (_reaches_the_cap, 3),
+        (_leaks_the_token, 4),
+        (_fails_every_run, 5),
+        (_hits_the_limit, 75),
+        (_is_interrupted, 130),
+        (_fails_evaluation, 2),
+    ],
+)
+def test_a_failed_increment_with_the_option_keeps_the_old_brief(
+    world: World,
+    capsys: pytest.CaptureFixture[str],
+    spoil: Callable[[World, dict[str, object]], None],
+    expected: int,
+) -> None:
+    """A failed increment with the option keeps the old brief; it can be repeated."""
+    world.sandboxes.proposers = {"p1": writes("auto-a")}
+    run_increment(world.increment(run_record=_OLD_BRIEF))
+    before = tree_digest(world.root / "state" / "current")
+    options: dict[str, object] = {}
+    spoil(world, options)
+
+    def make() -> Increment:
+        return world.increment(run_record=_NEW_BRIEF, cap=options.get("cap"))
+
+    status = run_increments(make, 1, TOKEN, accept_new_brief=True)
+
+    assert status == expected
+    assert "the saved state is unchanged" in capsys.readouterr().err
+    assert tree_digest(world.root / "state" / "current") == before
+    assert _recorded_brief(world) == "old"
+    assert _brief_changes(world) == []
+    world.sandboxes.proposers = {}
+    world.evaluator.failure = None
+    options.clear()
+
+    assert run_increments(make, 1, TOKEN, accept_new_brief=True) == 0
+    assert _recorded_brief(world) == "new"
+    assert [c["increment"] for c in _brief_changes(world)] == [2]
+
+
+def test_the_command_accepts_a_new_brief_for_the_first_of_count_increments(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`--accept-new-brief --count N` changes the brief once; the rest follow it."""
+    run_increment(world.increment(run_record=_OLD_BRIEF))
+    monkeypatch.setattr(
+        "autoresearch.proposers.cli.configure_logging", lambda _: None
+    )
+    monkeypatch.setattr(
+        "autoresearch.proposers.cli._increment_factory",
+        lambda *_: lambda: world.increment(run_record=_NEW_BRIEF),
+    )
+
+    def invoke(*options: str) -> Result:
+        # The command takes the token out of the environment each time.
+        monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", TOKEN)
+        return CliRunner().invoke(app, ["increment", *options])
+
+    refused = invoke()
+    assert refused.exit_code == 2
+    assert "--accept-new-brief" in refused.output
+    result = invoke("--accept-new-brief", "--count", "3")
+
+    assert result.exit_code == 0, result.output
+    summaries = [json.loads(line) for line in result.stdout.splitlines()]
+    assert [summary["increment"] for summary in summaries] == [2, 3, 4]
+    assert _recorded_brief(world) == "new"
+    assert [c["increment"] for c in _brief_changes(world)] == [2]
 
 
 def _irregular(kind: str, folder: Path, outside: Path) -> None:

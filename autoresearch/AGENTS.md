@@ -24,6 +24,7 @@ Experiment tooling on the long-lived `autoresearch` branch. See
 - **Nothing from a proposer-writable place is executed by the host.** Steps inside a sandbox are `remote.py` programs run as `python3 -I -c`; never add a `sh -c` script or a tool that imports from `/sandbox`, `/tmp` or the home directory. `FakeSandboxes` runs those programs for real and refuses any other command.
 - **Bounded downloads.** What comes back is one tar packed by `remote.PACK` within `layout.LIMITS` and checked again by `remote.extract`; never download a folder from a sandbox, and never store proposer content without a limit.
 - **The increment never calls `final`**, and it replaces the saved state only through `SavedState.commit`, after every step succeeded.
+- **The run record binds a state.** `_check_run_record` in [`proposers/increment.py`](proposers/increment.py) refuses any difference from the saved `run.json`. The one exception is `increment --accept-new-brief`, for an experimenter who changed the brief mid-experiment (it steers the search, not the judging): it accepts a record that differs **only** in `brief_sha256` and never any other key. The change is appended to `brief_changes.jsonl` in the committed generation (increment, old and new digest, time), carried forward like `history.jsonl` and covered by the manifest. A state whose brief never changed must stay byte-identical: no file, no key. With `--count`, the option applies to the first increment only (`run_increments`).
 
 ## Layout
 

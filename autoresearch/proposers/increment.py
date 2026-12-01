@@ -8,6 +8,8 @@ The saved state is a directory of generations:
         run.json                      run record: image, versions, model, effort, digests
         progress.json                 increments, candidates evaluated, accepted, dry streak
         history.jsonl                 every submitted candidate with its verdict
+        brief_changes.jsonl           brief changes accepted with
+                                      --accept-new-brief (only once there is one)
         proposers/<p>/notes.md        private notes of one proposer
         proposers/<p>/work/           its scratch space
         evaluation/                   #40's state: ledger.jsonl, rules/, verdicts/
@@ -75,6 +77,8 @@ from autoresearch.scorer.store import write_json
 
 DEFAULT_STATE = Path("autoresearch/out/proposers")
 BRIEF = Path(__file__).resolve().parent / "brief.md"
+BRIEF_KEY = "brief_sha256"
+BRIEF_CHANGES = "brief_changes.jsonl"
 EXIT_CAP = 3
 EXIT_LEAK = 4
 EXIT_RUNS_FAILED = 5
@@ -181,6 +185,8 @@ class Increment:
     run_record: Mapping[str, str]
     brief: str
     cap: int | None = None
+    # Continue a state whose run record differs only in the brief's digest.
+    accept_new_brief: bool = False
     log: Callable[[str], None] = lambda _message: None
 
 
@@ -200,11 +206,17 @@ def run_increment(increment: Increment) -> dict[str, Any]:
                 f"{progress.evaluated_total} candidates evaluated, cap "
                 f"{increment.cap}: no increment started"
             )
-        _check_run_record(current, increment.run_record)
+        brief_change = _check_run_record(
+            current,
+            increment.run_record,
+            accept_new_brief=increment.accept_new_brief,
+        )
         number = progress.increments + 1
         work = saved.begin()
         try:
-            summary = _Steps(increment, work, number, progress).run()
+            summary = _Steps(
+                increment, work, number, progress, brief_change
+            ).run()
             saved.commit(work, number)
         except BaseException:
             remove_tree(work)
@@ -222,8 +234,10 @@ class _Steps:
         work: Path,
         number: int,
         progress: Progress,
+        brief_change: tuple[str | None, str | None] | None = None,
     ) -> None:
         self.increment = increment
+        self.brief_change = brief_change
         self.settings = increment.settings
         self.backend = increment.backend
         self.work = work
@@ -536,6 +550,20 @@ class _Steps:
             ),
         )
         write_json(self.work / "run.json", dict(self.increment.run_record))
+        if self.brief_change is not None:
+            old, new = self.brief_change
+            changes = self.work / BRIEF_CHANGES
+            line = json.dumps(
+                {
+                    "increment": self.number,
+                    "old_brief_sha256": old,
+                    "new_brief_sha256": new,
+                    "time": datetime.now(UTC).isoformat(timespec="seconds"),
+                },
+                sort_keys=True,
+            )
+            previous = changes.read_bytes() if changes.is_file() else b""
+            write_bytes(changes, previous + (line + "\n").encode("utf-8"))
 
     def summary(
         self,
@@ -762,18 +790,44 @@ def accepted_count(evaluation: Path) -> int:
     )
 
 
-def _check_run_record(current: Path | None, record: Mapping[str, str]) -> None:
+def _check_run_record(
+    current: Path | None,
+    record: Mapping[str, str],
+    *,
+    accept_new_brief: bool = False,
+) -> tuple[str | None, str | None] | None:
+    """Refuse a state run otherwise; return an accepted brief change.
+
+    With `accept_new_brief`, a record that differs only in the brief's
+    digest is accepted: the old and new digests are returned. Any other
+    difference is refused whatever the option.
+    """
     if current is None or not (current / "run.json").is_file():
-        return
+        return None
     saved = json.loads((current / "run.json").read_text("utf-8"))
-    if differ := sorted(
+    differ = sorted(
         key for key in {*saved, *record} if saved.get(key) != record.get(key)
-    ):
+    )
+    if not differ:
+        return None
+    if differ == [BRIEF_KEY]:
+        if accept_new_brief:
+            return saved.get(BRIEF_KEY), record.get(BRIEF_KEY)
         raise RunRecordError(
-            f"the run record differs in {', '.join(differ)}: this state was "
-            "run with another image, version, model, effort or settings; "
-            "restore them or start a new state"
+            f"the run record differs in {BRIEF_KEY}: this state was run with "
+            "another brief; restore it, start a new state, or pass "
+            "--accept-new-brief to continue this state with the new brief"
         )
+    raise RunRecordError(
+        f"the run record differs in {', '.join(differ)}: this state was "
+        "run with another image, version, model, effort or settings; "
+        "restore them or start a new state"
+        + (
+            " (--accept-new-brief accepts a changed brief only)"
+            if BRIEF_KEY in differ
+            else ""
+        )
+    )
 
 
 def files_digest(*paths: Path) -> str:

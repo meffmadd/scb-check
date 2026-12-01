@@ -1,7 +1,9 @@
 """Command-line entry: `uv run python -m autoresearch.proposers COMMAND`.
 
 - `image`: fetch the ast-grep documentation and build the proposer image.
-- `increment`: run one increment (or `--count N`) from the saved state.
+- `increment`: run one increment (or `--count N`) from the saved state;
+  `--accept-new-brief` continues a state whose run record differs only in
+  the brief (recorded in the generation's `brief_changes.jsonl`).
 - `cleanup`: delete the sandboxes of a state; `--discard-state` also
   deletes the saved state, ledger included.
 - `sandboxes`: print the sandbox names of a state (they hold a digest of
@@ -24,6 +26,7 @@ import json
 import os
 import shutil
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Annotated
 
@@ -134,6 +137,14 @@ def increment(  # noqa: PLR0913 - CLI options
         Path, typer.Option("--splits", help="Split file (splits.toml).")
     ] = DEFAULT_SPLIT_FILE,
     proposers: ProposersOption = DEFAULT_PROPOSERS_CONFIG,
+    accept_new_brief: Annotated[  # noqa: FBT002 - a CLI flag
+        bool,
+        typer.Option(
+            "--accept-new-brief",
+            help="Continue a state run with another brief; any other "
+            "difference is still refused. Recorded in brief_changes.jsonl.",
+        ),
+    ] = False,
 ) -> None:
     """Run increments from the saved state: sync, propose, evaluate, save."""
     configure_logging(0)
@@ -164,21 +175,35 @@ def increment(  # noqa: PLR0913 - CLI options
             f"error: {type(exc).__name__}: {redact.text(str(exc))}", err=True
         )
         raise typer.Exit(code=2) from exc
-    raise typer.Exit(code=run_increments(make, count, token))
+    raise typer.Exit(
+        code=run_increments(
+            make, count, token, accept_new_brief=accept_new_brief
+        )
+    )
 
 
 def run_increments(
-    make: Callable[[], Increment], count: int, token: str
+    make: Callable[[], Increment],
+    count: int,
+    token: str,
+    *,
+    accept_new_brief: bool = False,
 ) -> int:
     """Run up to `count` increments; return the exit status (see module doc).
 
     Every failure ends the loop with its status and a message without the
     token; the saved state is unchanged by a failed increment.
+    `accept_new_brief` applies to the first increment only; the ones after
+    it find the new brief recorded.
     """
     redact = TokenGuard(token)
-    for _ in range(count):
+    for index in range(count):
         try:
-            summary = run_increment(make())
+            summary = run_increment(
+                replace(
+                    make(), accept_new_brief=accept_new_brief and index == 0
+                )
+            )
         except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - each gets a status
             status, label = next(
                 (status, label)

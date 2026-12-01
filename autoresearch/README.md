@@ -365,6 +365,21 @@ and 4 use the subscription token; step 7 revokes it.
    uv run python -m autoresearch.proposers increment --count 5 --cap 120
    ```
 
+   *Optional: change the brief mid-experiment.* Edit
+   [`proposers/brief.md`](proposers/brief.md) between increments, then add
+   `--accept-new-brief` to the next run, once. Without it the increment
+   refuses the changed brief (exit status 2). The option accepts a changed
+   brief only: a changed image, version, model, effort, setting or split is
+   still refused. The change is recorded in
+   `autoresearch/out/proposers/current/brief_changes.jsonl` (see
+   [Run increments](#run-increments)). Before running, check that every
+   path and command the new brief names still exists in a synced sandbox:
+   `uv run pytest tests/autoresearch/test_proposers_preflight.py`.
+
+   ```bash
+   uv run python -m autoresearch.proposers increment --accept-new-brief --count 5 --cap 120
+   ```
+
 5. **Delete the sandboxes**, keeping the saved state.
 
    ```bash
@@ -505,6 +520,7 @@ cannot check without a token is listed under [A pilot](#a-pilot).
 ```bash
 uv run python -m autoresearch.proposers increment                 # one increment
 uv run python -m autoresearch.proposers increment --count 5 --cap 120
+uv run python -m autoresearch.proposers increment --accept-new-brief   # after editing the brief
 uv run python -m autoresearch.proposers sandboxes                 # their names
 uv run python -m autoresearch.proposers cleanup                   # delete the sandboxes
 uv run python -m autoresearch.proposers cleanup --discard-state --state DIR
@@ -537,6 +553,8 @@ generations/NNNN/              the current and, until it is validated, the previ
   progress.json                increments, evaluated, accepted, dry streak
   history.jsonl                every submitted candidate: increment, proposer,
                                number, rule text, verdict (no numbers)
+  brief_changes.jsonl          only once the brief was changed with
+                               --accept-new-brief: one line per change
   proposers/<p>/notes.md, work/
   evaluation/                  #40's state: ledger.jsonl, rules/, verdicts/
   transcripts/increment-NNNN/<p>.jsonl
@@ -556,7 +574,31 @@ An increment holds the lock of the saved evaluation state, the one `final`
 takes, from start to end, so the two never run at the same time; it refuses
 a state whose ledger holds a final record, and it never deletes a
 generation that holds one. The run record is written by the first increment; a later increment refuses
-to run when the image, versions, model, effort or any of those files differ.
+to run when the image, versions, model, effort or any of those files differ
+(exit status 2, the saved state unchanged).
+
+The brief is the one exception that can be allowed. It steers the search
+but does not change how candidates are judged, so a state can carry on with
+a new brief: its accepted rules, history and the proposers' notes stay.
+`increment --accept-new-brief` runs an increment whose run record differs
+from the saved one **only** in the brief's digest; any other difference is
+still refused, with or without the option, and with an unchanged brief the
+option does nothing. The change is recorded in the generation the increment
+commits, in `brief_changes.jsonl`, one JSON line per change:
+
+```json
+{"increment": 7, "new_brief_sha256": "…", "old_brief_sha256": "…", "time": "2026-12-01T10:00:00+00:00"}
+```
+
+`increment` is the first increment run with the new brief. The file is
+carried into every later generation, like the history, and is covered by
+the manifest; `run.json` holds the new digest from then on. A state whose
+brief never changed has no such file. If the increment fails or is
+discarded (any non-zero exit status), nothing is recorded, the old brief is
+still the recorded one, and the same command can be run again. With
+`--count N`, the option applies to the first increment; the ones after it
+find the new brief recorded.
+
 The final evaluation, run once by the experimenter, reads the evaluation
 state: `final --state autoresearch/out/proposers/current/evaluation`.
 
