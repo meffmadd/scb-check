@@ -911,10 +911,10 @@ def test_a_content_ast_grep_cannot_read_whole_adds_no_fragment(
 def test_a_content_with_carriage_return_line_breaks_adds_no_fragment(
     store_of: Callable[..., Corpus], tmp_path: Path, locality: Locality
 ) -> None:
-    """scb-check counts lone CR as a line break, ast-grep does not.
+    """scb-check counts lone CR as a line break, tree-sitter does not.
 
-    The store keeps such a file; its line numbers mean nothing to ast-grep,
-    so none of its matches survives and it gives no window or unit.
+    The store keeps such a file; its tree has an error, so none of its
+    matches survives and it gives no window or unit.
     """
     old_mac = b"def f(x):\r    return x == None\r\r\rdef g(y):\r    return y == None\r"
     result = _measure(
@@ -1195,3 +1195,29 @@ def test_code_on_a_line_of_a_multi_line_string_has_no_window(
 
     assert (result["matches"], result["survived"], result["extra"]) == (1, 0, 0)
     assert _measure(store_of, tmp_path, rule, FUNCTION, app=code)["pass"]
+
+
+@pytest.mark.parametrize("locality", [FUNCTION, LINE])
+@pytest.mark.parametrize(
+    "code",
+    [
+        b"def f(x):\n    return x == None  # a\rb\n\n\ndef g(y):\n    return y == None\n",
+        b'def f(x):\n    s = """a\rb"""\n    return x == None\n\n\ndef g(y):\n    return y == None\n',
+    ],
+    ids=["in-a-comment", "in-a-string"],
+)
+def test_a_lone_carriage_return_inside_a_token_leaves_the_content_usable(
+    store_of: Callable[..., Corpus],
+    tmp_path: Path,
+    code: bytes,
+    locality: Locality,
+) -> None:
+    """ast-grep's lines are the gate's there: every match survives.
+
+    A carriage return that breaks a line makes a tree error instead (see
+    the test above), so such a content is unusable for that reason.
+    """
+    result = _measure(store_of, tmp_path, PLAIN, locality, app=code)
+
+    assert (result["matches"], result["survived"], result["extra"]) == (2, 2, 0)
+    assert result["unusable_contents"] == 0

@@ -32,13 +32,12 @@ unit (a class with methods, a block of definitions, the whole module) has
 no unit. A match on a class header never sees the class body. Every unit of
 every file is scanned for the extra share.
 
-A content that ast-grep does not read whole with scb-check's line numbers
-has no units at either level: one that is not valid UTF-8 (ast-grep skips
-it; scb-check keeps it, read with replacement characters) and one with a
-carriage return that is not part of CRLF (scb-check reads universal
-newlines, ast-grep counts line feeds only); nor has one whose
-tree-sitter-python tree has an error (scb-check leaves those out of a
-store, so only a store built otherwise holds one). None of such a
+A content that ast-grep does not read whole has no units at either level:
+one that is not valid UTF-8 (ast-grep skips it; scb-check keeps it, read
+with replacement characters); nor has one whose tree-sitter-python tree
+has an error (scb-check leaves most of those out of a store, but it keeps
+a file whose line breaks are lone carriage returns, which it reads as
+universal newlines and tree-sitter does not). None of such a
 content's matches survives and it adds no fragment, so a rule cannot pass
 by matching mostly in such files.
 
@@ -90,7 +89,7 @@ from autoresearch.scorer.store import write_json
 FUNCTION = "function"
 LINE = "line"
 # Bump when the fragments of a level change, so cached ones are not reused.
-FRAGMENT_FORMAT = 8
+FRAGMENT_FORMAT = 9
 _PARSER = Parser(Language(tree_sitter_python.language()))
 # The packages whose versions key the fragment cache.
 _CUTTERS = ("tree-sitter", "tree-sitter-python", "ast-grep-cli")
@@ -246,20 +245,20 @@ class UnitFinder:
 
 
 def usable(data: bytes) -> bool:
-    """Whether ast-grep reads the content whole, with scb-check's lines.
+    """Whether ast-grep reads the content whole.
 
     ast-grep skips a file that is not valid UTF-8 (scb-check reads it with
     replacement characters and keeps it), so the whole-file scan has no
     match there while fragments avoiding the bad bytes would. A carriage
-    return without a line feed is a line break to scb-check (universal
-    newlines) but not to ast-grep, which then puts every match of the file
-    on its first line.
+    return without a line feed needs no check: inside a comment or string
+    ast-grep's lines are the gate's (both count line feeds), and as a line
+    break it gives the tree an error, so the content has no units anyway.
     """
     try:
         data.decode("utf-8")
     except UnicodeDecodeError:
         return False
-    return b"\r" not in data.replace(b"\r\n", b"")
+    return True
 
 
 def function_units(data: bytes) -> tuple[FileUnits, dict[str, bytes]]:

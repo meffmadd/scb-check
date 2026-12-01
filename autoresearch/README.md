@@ -345,15 +345,16 @@ round's verdict file shows each candidate's survival and extra shares.
 | `line` | its own lines, with their common indentation removed so that an indented statement parses; fragment lines map back to file lines. A match longer than `max_match_lines` (1) does not survive | every window of 1 to `max_match_lines` lines of every file that starts and ends on a non-blank line and holds no line of a string spanning several lines (docstring lines are text; a line that opens such a string after code, like an assignment, stays a code line; comment lines are windows). So code on a later line of such a string has no window: after its closing quotes (`""", x == None)`, `"""; print(x)`) or in an f-string's `{...}` on an inner line. Its matches are lost (they count against the rule) and it adds no extra |
 
 - **Contents the gate cannot cut.** A content that ast-grep does not read
-  whole with scb-check's line numbers has no units and no windows, at
-  either level: none of its matches survives and it adds no fragment, so a
-  rule cannot pass by matching mostly in such files. That is a content
-  that is not valid UTF-8 (scb-check keeps it, read with replacement
-  characters; ast-grep skips the file) and one with a carriage return
-  outside CRLF (scb-check reads universal newlines, so it counts more lines
-  than ast-grep, which puts every match on the first line). The same holds
-  for a content whose tree-sitter-python tree has an error; scb-check leaves those out of a store, but a file with
-  lone carriage returns parses for scb-check and not for the gate. The
+  whole has no units and no windows, at either level: none of its matches
+  survives and it adds no fragment, so a rule cannot pass by matching
+  mostly in such files. That is a content that is not valid UTF-8
+  (scb-check keeps it, read with replacement characters; ast-grep skips the
+  file). The same holds for a content whose tree-sitter-python tree has an
+  error; scb-check leaves most of those out of a store, but a file whose
+  line breaks are lone carriage returns parses for scb-check (universal
+  newlines) and not for tree-sitter. A lone carriage return inside a
+  comment or string changes nothing: ast-grep and the gate both count line
+  feeds, so such a content is cut like any other. The
   ledger records `unusable_contents` and `unusable_matches`.
 - **Lone clauses at level `line`.** Cut out alone, a one-line `elif`,
   `else` or `except` clause, or a line from the middle of a multi-line
