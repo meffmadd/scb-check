@@ -74,20 +74,49 @@ _LIMIT = re.compile(
 # The token arrives on standard input and lives only in the run's
 # environment. HOME and the configuration directory are fresh per run, so a
 # proposer starts without memory other than notes.md.
+# Built-in tools a proposer gets: files and a shell, nothing that reaches
+# the network or starts a subagent. `--tools` sets the built-in set;
+# `--disallowedTools` also removes the web, subagent, skill and MCP tools by
+# name, and the only MCP configuration is an empty one.
+PROPOSER_TOOLS = ("Bash", "Read", "Edit", "Write", "Glob", "Grep")
+DENIED_TOOLS = (
+    "WebSearch",
+    "WebFetch",
+    "Agent",
+    "Task",
+    "Skill",
+    "ToolSearch",
+    "mcp__*",
+)
+NO_MCP = '{"mcpServers":{}}'
+# The token arrives on standard input and lives only in the run's
+# environment. HOME and the configuration directory are fresh per run, so a
+# proposer starts without memory other than notes.md. The prompt comes last,
+# after a flag without values, because --tools and --mcp-config take several.
 PROPOSER_SCRIPT = (
     "IFS= read -r CLAUDE_CODE_OAUTH_TOKEN || true; "
     "export CLAUDE_CODE_OAUTH_TOKEN; "
-    "export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1; "
+    "export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 "
+    "ENABLE_CLAUDEAI_MCP_SERVERS=false; "
     'home=$(mktemp -d); export HOME="$home" CLAUDE_CONFIG_DIR="$home/.claude"; '
-    'exec claude -p "$1" --model "$2" --effort "$3" '
+    'exec claude --tools "$4" --disallowedTools "$5" '
+    '--strict-mcp-config --mcp-config "$6" '
+    '--model "$2" --effort "$3" '
     "--dangerously-skip-permissions --no-session-persistence "
-    "--output-format stream-json --verbose < /dev/null"
+    '--output-format stream-json --verbose -p "$1" < /dev/null'
+)
+_WEB_BLOCKS = frozenset(
+    {"server_tool_use", "web_search_tool_result", "web_fetch_tool_result"}
 )
 PREPARE = ("preflight", "--prepare")
 
 
 class LimitReachedError(RuntimeError):
     """A proposer run hit the subscription limit; the increment was discarded."""
+
+
+class WebAccessError(RuntimeError):
+    """A transcript shows a web or MCP tool; the increment was discarded."""
 
 
 class CapReachedError(RuntimeError):
@@ -203,6 +232,12 @@ class _Steps:
                     f"the transcript of proposer(s) {', '.join(leaked)} holds "
                     "the token; the increment and its transcripts were discarded"
                 )
+            if web := sorted(p for p, run in runs.items() if run.web):
+                raise WebAccessError(
+                    f"the transcript of proposer(s) {', '.join(web)} shows a "
+                    "web search, web fetch or MCP tool, which the run must not "
+                    "have; the increment was discarded"
+                )
             if limited := sorted(p for p, run in runs.items() if run.limited):
                 raise LimitReachedError(
                     f"proposer(s) {', '.join(limited)} hit the subscription "
@@ -267,13 +302,14 @@ class _Steps:
 
     def run_proposer(self, proposer: str) -> _Run:
         guard = TokenGuard(self.increment.token)
-        limited = leaked = False
+        limited = leaked = web = False
         path = self.attempt / f"{proposer}.jsonl"
         with path.open("w", encoding="utf-8") as transcript:
 
             def on_line(line: str) -> None:
-                nonlocal limited, leaked
+                nonlocal limited, leaked, web
                 limited = limited or is_limit_error(line)
+                web = web or uses_web(line)
                 leaked = leaked or guard.found(line.encode("utf-8"))
                 # The literal token never reaches the disk; the run is
                 # discarded anyway when any encoding of it appears.
@@ -292,7 +328,7 @@ class _Steps:
                 on_line=on_line,
             )
         leaked = leaked or guard.found(path.read_bytes())
-        return _Run(status=status, limited=limited, leaked=leaked)
+        return _Run(status=status, limited=limited, leaked=leaked, web=web)
 
     # -- collect ------------------------------------------------------------
 
@@ -425,6 +461,7 @@ class _Run:
     status: int
     limited: bool
     leaked: bool
+    web: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -448,7 +485,41 @@ def sync_sandbox(backend: Backend, name: str, staged: Path) -> None:
 
 def proposer_argv(brief: str, model: str, effort: str) -> tuple[str, ...]:
     """The headless Claude run of one proposer; the token comes on stdin."""
-    return ("sh", "-c", PROPOSER_SCRIPT, "proposer", brief, model, effort)
+    return (
+        "sh",
+        "-c",
+        PROPOSER_SCRIPT,
+        "proposer",
+        brief,
+        model,
+        effort,
+        ",".join(PROPOSER_TOOLS),
+        ",".join(DENIED_TOOLS),
+        NO_MCP,
+    )
+
+
+def uses_web(line: str) -> bool:
+    """Whether a transcript line shows a web search or fetch, or an MCP tool."""
+    try:
+        message = json.loads(line)
+    except json.JSONDecodeError:
+        return False
+    pending = [message]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, dict):
+            kind = item.get("type")
+            name = str(item.get("name", ""))
+            if kind in _WEB_BLOCKS or (
+                kind == "tool_use"
+                and (name in DENIED_TOOLS or name.startswith("mcp__"))
+            ):
+                return True
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+    return False
 
 
 def is_limit_error(line: str) -> bool:

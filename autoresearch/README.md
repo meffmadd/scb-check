@@ -538,11 +538,18 @@ refuses the whole upload if any file's SHA-256 equals a Python content of
 the validation, test, gate or final store that is not also in the train or
 visible store. Downloads keep only folders and regular files.
 
-A run is `claude -p <brief> --model <model> --effort <effort>
---dangerously-skip-permissions --output-format stream-json --verbose`,
-inside the sandbox only, with a fresh home directory (no memory but
-`notes.md`), non-essential traffic disabled and the time limit from
-`proposers.toml`. A run that fails or times out still contributes its outbox.
+A run is `claude --tools Bash,Read,Edit,Write,Glob,Grep --disallowedTools
+WebSearch,WebFetch,Agent,Task,Skill,ToolSearch,mcp__* --strict-mcp-config
+--mcp-config '{"mcpServers":{}}' --model <model> --effort <effort>
+--dangerously-skip-permissions --output-format stream-json --verbose -p
+<brief>`, inside the sandbox only, with a fresh home directory (no memory but
+`notes.md`), non-essential traffic and claude.ai connectors disabled, and the
+time limit from `proposers.toml`. The proposer gets files and a shell and
+nothing else: no web search or fetch (server-side tools that would pass
+through the allowed Anthropic endpoint), no subagents, no skills, no MCP
+server. A transcript that nevertheless shows a web search or fetch block or
+an MCP tool fails the increment (exit 2, saved state unchanged). A run that
+fails or times out still contributes its outbox.
 
 ### Preflight
 
@@ -572,6 +579,22 @@ accepts the token in the sandbox, reaches the API under the policy with
 non-essential traffic disabled (the sandbox log, `openshell logs
 autoresearch-p1`, lists any denied endpoint), how a subscription-limit error
 looks in the transcript, and the time a run takes.
+
+In the pilot's transcript, confirm that no web tool was available or used:
+
+- the first `"type":"system"` event with `"subtype":"init"` lists under
+  `"tools"` only `Bash`, `Read`, `Edit`, `Write`, `Glob` and `Grep` (no
+  `WebSearch`, `WebFetch`, `Agent` or `Task`, no `mcp__` name), and its
+  `"mcp_servers"` list is empty;
+- no event holds a content block of type `server_tool_use`,
+  `web_search_tool_result` or `web_fetch_tool_result`, or a `tool_use` named
+  `WebSearch` or `WebFetch` (the increment would have failed on these, so a
+  completed pilot already shows their absence):
+
+  ```bash
+  grep -c -E '"(server_tool_use|web_search_tool_result|web_fetch_tool_result)"|"name": ?"(WebSearch|WebFetch)"' TRANSCRIPT.jsonl   # 0
+  head -c 3000 TRANSCRIPT.jsonl   # the init event and its "tools"
+  ```
 
 ## Known limits
 

@@ -27,7 +27,10 @@ from autoresearch.proposers.increment import CapReachedError
 from autoresearch.proposers.increment import LimitReachedError
 from autoresearch.proposers.increment import RunRecordError
 from autoresearch.proposers.increment import SavedState
+from autoresearch.proposers.increment import WebAccessError
+from autoresearch.proposers.increment import proposer_argv
 from autoresearch.proposers.increment import run_increment
+from autoresearch.proposers.increment import uses_web
 from autoresearch.proposers.sandbox import OpenShell
 from autoresearch.proposers.sandbox import SandboxError
 from autoresearch.proposers.sandbox import host_environment
@@ -531,3 +534,112 @@ def test_the_command_refuses_to_start_without_a_token(
 
     assert result.exit_code == 2
     assert "CLAUDE_CODE_OAUTH_TOKEN" in result.output
+
+
+def test_claude_is_started_with_file_and_shell_tools_only(
+    tmp_path: Path,
+) -> None:
+    """Claude is started with file and shell tools only."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    stub = bin_dir / "claude"
+    stub.write_text(
+        "#!/bin/sh\n"
+        'python3 -c \'import json, os, sys; print(json.dumps({"argv": sys.argv[1:], '
+        '"token": os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"), '
+        '"mcp": os.environ.get("ENABLE_CLAUDEAI_MCP_SERVERS")}))\' "$@"\n'
+    )
+    stub.chmod(0o755)
+    workdir = tmp_path / "sandbox"
+    workdir.mkdir()
+    (workdir / "mcp__planted").write_text("a glob must not expand to this")
+    env = {"PATH": f"{bin_dir}:/usr/bin:/bin"}
+
+    result = subprocess.run(  # noqa: S603 - the real proposer script, stub claude
+        proposer_argv("the brief", "claude-opus-5-5", "high"),
+        input=TOKEN.encode() + b"\n",
+        capture_output=True,
+        cwd=workdir,
+        env=env,
+        check=True,
+    )
+
+    seen = json.loads(result.stdout)
+    argv = seen["argv"]
+    tools = argv[argv.index("--tools") + 1].split(",")
+    denied = argv[argv.index("--disallowedTools") + 1].split(",")
+    assert sorted(tools) == ["Bash", "Edit", "Glob", "Grep", "Read", "Write"]
+    assert {"WebSearch", "WebFetch", "Agent", "Task", "mcp__*"} <= set(denied)
+    assert "--strict-mcp-config" in argv
+    assert json.loads(argv[argv.index("--mcp-config") + 1]) == {
+        "mcpServers": {}
+    }
+    assert argv[-2:] == ["-p", "the brief"]
+    assert seen["token"] == TOKEN
+    assert seen["mcp"] == "false"
+    assert TOKEN not in " ".join(argv)
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        {
+            "type": "assistant",
+            "message": {
+                "content": [
+                    {"type": "tool_use", "name": "WebSearch", "input": {}}
+                ]
+            },
+        },
+        {
+            "type": "assistant",
+            "message": {
+                "content": [{"type": "server_tool_use", "name": "web_search"}]
+            },
+        },
+        {
+            "type": "user",
+            "message": {"content": [{"type": "web_fetch_tool_result"}]},
+        },
+        {
+            "type": "assistant",
+            "message": {"content": [{"type": "tool_use", "name": "mcp__x__y"}]},
+        },
+    ],
+)
+def test_a_transcript_showing_web_access_discards_the_increment(
+    world: World, event: dict[str, object]
+) -> None:
+    """A transcript showing web access discards the increment."""
+    run_increment(world.increment())
+    before = tree_digest(world.root / "state" / "current")
+
+    def browsing(workdir: Path, token: str, emit: Callable[[str], None]) -> int:  # noqa: ARG001
+        emit(json.dumps(event) + "\n")
+        return 0
+
+    world.sandboxes.proposers = {"p3": browsing}
+
+    with pytest.raises(WebAccessError, match="p3"):
+        run_increment(world.increment())
+
+    assert tree_digest(world.root / "state" / "current") == before
+
+
+def test_reading_about_web_tools_is_not_web_access() -> None:
+    """Reading about web tools is not web access."""
+    line = json.dumps(
+        {
+            "type": "user",
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "content": '{"type": "server_tool_use", "name": "WebSearch"}',
+                    }
+                ]
+            },
+        }
+    )
+
+    assert uses_web(line) is False
