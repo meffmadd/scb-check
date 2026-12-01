@@ -15,6 +15,7 @@ identity is its rule content: the SHA-256 of `rule.yaml`'s bytes.
 from __future__ import annotations
 
 import hashlib
+import re
 from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,6 +29,9 @@ RULE_FILE = "rule.yaml"
 POSITIVE = "positive"
 NEGATIVE = "negative"
 AUTO_PREFIX = "auto-"
+# Lowercase letters and digits in hyphen-separated words after the prefix:
+# an id names a folder in the state, so it may never act as a path.
+RULE_ID_PATTERN = re.compile(r"auto-[a-z0-9]+(?:-[a-z0-9]+)*")
 _SEVERITIES = frozenset({"hint", "info", "warning"})
 _LANGUAGES = frozenset({"python", "py"})
 
@@ -72,6 +76,11 @@ def read_submission(folder: Path) -> Submission:
     )
 
 
+def is_safe_rule_id(rule_id: str) -> bool:
+    """Whether `rule_id` matches `RULE_ID_PATTERN` (and so is a safe folder name)."""
+    return RULE_ID_PATTERN.fullmatch(rule_id) is not None
+
+
 def format_problems(  # noqa: C901, PLR0912 - one flat list of checks
     submission: Submission,
     *,
@@ -84,6 +93,7 @@ def format_problems(  # noqa: C901, PLR0912 - one flat list of checks
 
     `taken_ids` are rule ids the candidate may not use: native rules,
     accepted auto rules, and ids that other new contents of the round share.
+    Ids are compared without regard to case.
     """
     if submission.text is None:
         return (f"missing or unreadable {RULE_FILE}",)
@@ -100,9 +110,12 @@ def format_problems(  # noqa: C901, PLR0912 - one flat list of checks
     rule_id = rule.get("id")
     if not isinstance(rule_id, str) or not rule_id.startswith(AUTO_PREFIX):
         problems.append(f"rule id must start with {AUTO_PREFIX!r}")
-    elif rule_id == AUTO_PREFIX:
-        problems.append("rule id needs a name after the prefix")
-    elif rule_id in taken_ids:
+    elif not is_safe_rule_id(rule_id):
+        problems.append(
+            f"rule id must be {AUTO_PREFIX!r} followed by lowercase letters "
+            "and digits in hyphen-separated words"
+        )
+    elif rule_id.lower() in {taken.lower() for taken in taken_ids}:
         problems.append(f"rule id {rule_id!r} is already used")
     if str(rule.get("language", "")).lower() not in _LANGUAGES:
         problems.append("language must be python")

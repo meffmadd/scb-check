@@ -284,7 +284,7 @@ def _taken_ids(
     contents_by_id: defaultdict[str, set[str | None]] = defaultdict(set)
     for digest, members in fresh.items():
         if members[0].rule_id is not None:
-            contents_by_id[members[0].rule_id].add(digest)
+            contents_by_id[members[0].rule_id.lower()].add(digest)
     shared = {
         rule_id for rule_id, ids in contents_by_id.items() if len(ids) > 1
     }

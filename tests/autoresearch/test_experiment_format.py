@@ -1,5 +1,6 @@
 """The candidate format contract, the thresholds file and per-problem rates."""
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -12,6 +13,7 @@ from autoresearch.scorer.rates import mean_rate
 from autoresearch.scorer.rates import native_lines
 from autoresearch.scorer.settings import DEFAULT_CONFIG
 from autoresearch.scorer.settings import load_settings
+from autoresearch.scorer.state import ExperimentState
 from autoresearch.scorer.store import build
 from autoresearch.scorer.store import load_corpus
 from autoresearch.scorer.submissions import format_problems
@@ -178,3 +180,60 @@ def test_a_rate_is_the_mean_over_problems_of_distinct_contents(
     # Pooled lines would give 5 / 120.
     assert mean_rate(corpus, native_lines(corpus)) == pytest.approx(0.125)
     assert RULE_A in corpus.native_rule_ids
+
+
+@pytest.mark.usefixtures("fakes")
+@pytest.mark.parametrize(
+    "rule_id",
+    [
+        "auto-x/y",
+        "auto-../../../escaped",
+        "auto-Good",
+        "auto-snake_case",
+        "auto--double",
+        "auto-trailing-",
+        "auto-dot.ted",
+        "auto-",
+    ],
+)
+def test_an_unsafe_rule_id_is_malformed(tmp_path: Path, rule_id: str) -> None:
+    """An unsafe rule id is malformed."""
+    folder = candidate(tmp_path, "c", "auto-x")
+    rule = folder / "rule.yaml"
+    rule.write_text(
+        rule.read_text("utf-8").replace("id: auto-x", f"id: '{rule_id}'"),
+        encoding="utf-8",
+    )
+
+    assert any("rule id" in problem for problem in _problems(folder))
+
+
+@pytest.mark.usefixtures("fakes")
+def test_a_taken_rule_id_is_matched_without_regard_to_case(
+    tmp_path: Path,
+) -> None:
+    """A taken rule id is matched without regard to case."""
+    folder = candidate(tmp_path, "c", "auto-good")
+
+    problems = format_problems(
+        read_submission(folder),
+        max_rule_lines=30,
+        min_positive=2,
+        min_negative=2,
+        taken_ids=("AUTO-GOOD",),
+    )
+
+    assert problems == ("rule id 'auto-good' is already used",)
+
+
+def test_an_unsafe_rule_id_is_never_used_as_a_folder(tmp_path: Path) -> None:
+    """An unsafe rule id is never used as a folder."""
+    folder = candidate(tmp_path / "c", "c", "auto-x")
+    state = ExperimentState(tmp_path / "state")
+
+    with pytest.raises(ValueError, match="safe folder name"):
+        state.add_accepted(
+            replace(read_submission(folder), rule_id="auto-../../escaped")
+        )
+
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["c"]

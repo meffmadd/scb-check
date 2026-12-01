@@ -184,7 +184,8 @@ uv run python -m autoresearch.scorer round CANDIDATES_DIR --state autoresearch/o
 `CANDIDATES_DIR` holds one folder per candidate:
 
 ```
-<name>/rule.yaml       one rule: id `auto-...`, language python, a message
+<name>/rule.yaml       one rule: id `auto-` plus lowercase letters and
+                       digits in hyphen-separated words, language python, a message
                        saying why the pattern hurts and what to write instead;
                        at most 30 lines; no files:/ignores:; severity hint,
                        info or warning
@@ -195,8 +196,9 @@ uv run python -m autoresearch.scorer round CANDIDATES_DIR --state autoresearch/o
 1. A rule content (SHA-256 of `rule.yaml`) already in the ledger gets its
    recorded verdict and no new evaluation. Rejection is final.
 2. `format`: the contract above, fixtures scanned by the scorer's own
-   ast-grep call, and an id not used by a native rule, an accepted rule or
-   another new rule of the round. A format rejection is logged but is not
+   ast-grep call, and an id not used (in any letter case) by a native rule,
+   an accepted rule or another new rule of the round. The id names the
+   rule's folder in the state, so nothing else may pass. A format rejection is logged but is not
    an evaluation and not final, because fixtures can be fixed.
 3. Rule contents that flag identical validation lines are merged and share
    one evaluation and verdict.

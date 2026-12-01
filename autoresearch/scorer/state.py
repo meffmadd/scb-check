@@ -22,6 +22,7 @@ from autoresearch.scorer.submissions import NEGATIVE
 from autoresearch.scorer.submissions import POSITIVE
 from autoresearch.scorer.submissions import RULE_FILE
 from autoresearch.scorer.submissions import Submission
+from autoresearch.scorer.submissions import is_safe_rule_id
 
 DEFAULT_STATE = Path("autoresearch/out/state")
 
@@ -88,8 +89,13 @@ class ExperimentState:
 
     def add_accepted(self, submission: Submission) -> None:
         """Copy an accepted candidate's rule and fixtures under its rule id."""
-        if submission.rule_id is None:
-            raise ValueError(f"{submission.name}: accepted without a rule id")
+        if submission.rule_id is None or not is_safe_rule_id(
+            submission.rule_id
+        ):
+            raise ValueError(
+                f"{submission.name}: rule id {submission.rule_id!r} is not a "
+                "safe folder name"
+            )
         target = self.rules_dir / submission.rule_id
         staging = self.rules_dir / f".{submission.rule_id}.tmp"
         shutil.rmtree(staging, ignore_errors=True)
