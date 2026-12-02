@@ -14,13 +14,13 @@ You are one of three independent researchers looking for new static-analysis rul
 
 **How rules are judged.** Your rules are evaluated on other problems and other clean projects that you cannot see. A rule is accepted only if it passes all of these, in order. You are told `accepted` or the names of all gates that failed, and nothing else.
 1. `format`: the candidate follows the format below and its examples behave as declared.
-2. `locality`: each match covers one line and is still found when that line is scanned on its own.
+2. `locality`: each match covers one line, is still found when that line is scanned on its own, and no new matches appear when every line is scanned on its own.
 3. `novelty`: at least half of the lines it flags are flagged neither by the existing rules nor by rules already accepted.
 4. `clean-ratio`: averaged per problem, the share of code lines it flags in agent-written code is at least twice the share it flags in well-reviewed projects, averaged per project. Flagging nothing in the clean projects passes.
 5. `support`: it matches in at least 5 of the hidden checkpoint series.
 6. `trend`: in the series where it matches, the share of flagged lines tends to rise from checkpoint to checkpoint, reliably enough to hold when problems are resampled (positive in 90% of resamples).
 
-Consequences worth thinking about: a rule tied to this one problem's domain will fail `support`. A rule that matches ordinary Python will fail `clean-ratio`. A rule whose matches simply grow in proportion to the code will fail `trend`, because only the share of flagged lines counts. A rule that needs the statement before or after, the enclosing function, or another function will fail `locality`. Two series of six checkpoints cannot tell you whether a trend is real; use the training code to understand how code degrades, not to measure it.
+Consequences worth thinking about: a rule tied to this one problem's domain will fail `support`. A rule that matches ordinary Python will fail `clean-ratio`. A rule whose matches simply grow in proportion to the code will fail `trend`, because only the share of flagged lines counts. A rule that needs the statement before or after, the enclosing function, or another function will fail `locality`. A rule that matches an `elif`, `else` or `except` line will also fail, because such a line does not parse alone. Two series of six checkpoints cannot tell you whether a trend is real; use the training code to understand how code degrades, not to measure it.
 
 **Candidate format.** Put each candidate in its own folder, `outbox/1` to `outbox/5`. At most five per session; number them in the order you want them considered.
 - `rule.yml`: exactly one ast-grep rule for Python, at most 30 lines. Its `id` starts with `auto-`. Its `message` says why the pattern hurts readability or maintainability and what to write instead.

@@ -423,8 +423,10 @@ uv run python -m autoresearch.proposers increment --settings autoresearch/config
   "You are told `accepted` or the names of all gates that failed", and the
   locality check added to preflight's list. A test pins the passages and
   keeps the rest word for word. The level `function` wording was approved
-  by the experimenter on 2026-12-01; **the level `line` wording still needs
-  the experimenter's approval before a line run.** A change of wording is
+  by the experimenter on 2026-12-01, the level `line` wording on
+  2026-12-02 (with the gate sentence naming the extra matches, and a
+  sentence saying that a rule on an `elif`, `else` or `except` line
+  fails). A change of wording is
   an edit of the brief file (and of the test's passage table); a state
   already started at that level continues only with `increment
   --accept-new-brief` (the run record holds the digest of the level's

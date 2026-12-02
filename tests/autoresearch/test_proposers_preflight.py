@@ -197,9 +197,11 @@ def test_preflight_refuses_settings_that_do_not_load(
     assert not (tmp_path / "cache" / "settings.toml").exists()
 
 
-# The level briefs' text, as the issue gives it: level `function` approved
-# by the experimenter on 2026-12-01, level `line` not yet approved. A change
-# of wording changes the brief file and this table together.
+# The level briefs' text: level `function` approved by the experimenter on
+# 2026-12-01, level `line` on 2026-12-02 (the issue's text with two changes:
+# the gate sentence names the extra matches, and a sentence on clause lines
+# joins the consequences). A change of wording changes the brief file and
+# this table together.
 _LOOKING_END = "and is rare in well-reviewed code."
 _TOLD = (
     "You are told `accepted` or the name of the first gate that failed, "
@@ -225,10 +227,13 @@ _PASSAGES = {
         "The rules will be used to judge a single edited line, so a rule must "
         "be decidable from the line it flags: it may not depend on the lines "
         "around it, on other functions, or on the size of the file.",
-        "`locality`: each match covers one line and is still found when that "
+        "`locality`: each match covers one line, is still found when that "
+        "line is scanned on its own, and no new matches appear when every "
         "line is scanned on its own.",
         "A rule that needs the statement before or after, the enclosing "
-        "function, or another function will fail `locality`.",
+        "function, or another function will fail `locality`. A rule that "
+        "matches an `elif`, `else` or `except` line will also fail, because "
+        "such a line does not parse alone.",
         "and whether each match is still found when its line is scanned on "
         "its own.",
     ),
