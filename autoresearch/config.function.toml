@@ -1,0 +1,50 @@
+# Thresholds of the evaluation layer (#40). Every ledger record carries the
+# SHA-256 of this file, so a changed threshold is visible in the ledger.
+
+[candidate]
+# Longest allowed rule file, in lines.
+max_rule_lines = 30
+# Fewest positive and negative fixture files.
+min_positive = 2
+min_negative = 2
+
+[gates]
+# novelty: share of the rule's flagged validation lines that no native rule
+# and no accepted auto rule flags.
+novelty_share = 0.5
+# clean-ratio: validation rate must be at least this times the gate clean rate.
+clean_ratio = 2.0
+# support: fewest validation series with at least one match.
+min_series = 5
+# trend: share of problem resamples in which the rule's own mean τ is positive.
+trend_share = 0.9
+
+[bootstrap]
+resamples = 2000
+seed = 0
+
+[final]
+# Success: the auto set's mean τ interval at this confidence lies above zero
+# and its test rate is at least `clean_ratio` times its final clean rate.
+confidence = 0.9
+# Reported beside it, without affecting success.
+reported_confidence = 0.95
+clean_ratio = 2.0
+
+# Proposers are told every gate a rejected candidate failed (#42), not only
+# the first; the ledger's verdict stays the first failed gate.
+[verdicts]
+all_failed_gates = true
+
+# The locality gate (#42) at level `function`: this file is config.toml plus
+# this table, and a state started with it continues with it only. See
+# "The locality gate" in README.md.
+[locality]
+level = "function"
+# Share of the rule's validation matches that must reappear in their fragment.
+min_survival = 0.95
+# Fragment-only matches, as a share of the validation matches, at most.
+max_extra = 0.05
+# Longest match, in lines, that can survive at level `line` (unused at
+# level `function`).
+max_match_lines = 1
