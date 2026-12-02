@@ -40,6 +40,7 @@ dev = [
     "pre-commit==4.6.0",
     "pytest==9.0.3",
     "pytest-snapshot==0.9.0",
+    "pytest-xdist==3.8.0",
     "ruff==0.15.11",
     "ty==0.0.32",
     "vulture==2.16",
@@ -50,7 +51,7 @@ packages = ["src/scb_check"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src", "."]
-addopts = "-q"
+addopts = "-q -n auto"
 markers = [
     "integration: integration tests that require external tools",
 ]

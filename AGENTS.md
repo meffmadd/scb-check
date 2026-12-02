@@ -39,7 +39,7 @@ uv run vulture
 
 4. Update affected documentation and AGENTS.md files. Keep README and `docs/` synchronized with current behavior and approaches.
 
-Single test: `uv run pytest tests/test_cli.py::test_name`.
+Single test: `uv run pytest tests/test_cli.py::test_name`. Tests run in parallel (`-n auto` from `pyproject.toml`); add `-n 0` for one process, which `-s` and a debugger need.
 
 ## Layout
 

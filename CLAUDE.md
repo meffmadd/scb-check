@@ -31,7 +31,7 @@ uv run vulture src/
 
 4. Update any AGENTS.md files for resources you changed.
 
-Single test: `uv run pytest tests/test_cli.py::test_name`.
+Single test: `uv run pytest tests/test_cli.py::test_name`. Tests run in parallel (`-n auto` from `pyproject.toml`); add `-n 0` for one process, which `-s` and a debugger need.
 
 ## Layout
 
