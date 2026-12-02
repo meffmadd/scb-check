@@ -40,19 +40,21 @@ from autoresearch.proposers.image import build_context
 from autoresearch.proposers.image import build_image
 from autoresearch.proposers.image import docs_dir
 from autoresearch.proposers.image import fetch_docs
-from autoresearch.proposers.increment import BRIEF
 from autoresearch.proposers.increment import DEFAULT_STATE
 from autoresearch.proposers.increment import EXIT_CAP
 from autoresearch.proposers.increment import EXIT_INTERRUPTED
 from autoresearch.proposers.increment import EXIT_LEAK
 from autoresearch.proposers.increment import EXIT_LIMIT
 from autoresearch.proposers.increment import EXIT_RUNS_FAILED
+from autoresearch.proposers.increment import LEVEL_KEY
 from autoresearch.proposers.increment import AllRunsFailedError
 from autoresearch.proposers.increment import CapReachedError
 from autoresearch.proposers.increment import Increment
 from autoresearch.proposers.increment import LimitReachedError
 from autoresearch.proposers.increment import RoundOutcome
 from autoresearch.proposers.increment import SavedState
+from autoresearch.proposers.increment import brief_for
+from autoresearch.proposers.increment import prepare_command
 from autoresearch.proposers.increment import run_increment
 from autoresearch.proposers.sandbox import TOKEN_ENV
 from autoresearch.proposers.sandbox import Backend
@@ -68,6 +70,7 @@ from autoresearch.scorer.roles import DEFAULT_DATA
 from autoresearch.scorer.roles import DataLayout
 from autoresearch.scorer.rounds import run_round
 from autoresearch.scorer.settings import DEFAULT_CONFIG
+from autoresearch.scorer.settings import PRESETS
 from autoresearch.scorer.settings import Settings
 from autoresearch.scorer.settings import load_settings
 from autoresearch.scorer.splits import DEFAULT_SPLIT_FILE
@@ -131,7 +134,11 @@ def increment(  # noqa: PLR0913 - CLI options
     data: DataOption = DEFAULT_DATA,
     settings: Annotated[
         Path,
-        typer.Option("--settings", help="Scorer thresholds (config.toml)."),
+        typer.Option(
+            "--settings",
+            help="Scorer thresholds and locality level (config.toml, "
+            "config.function.toml or config.line.toml).",
+        ),
     ] = DEFAULT_CONFIG,
     splits: Annotated[
         Path, typer.Option("--splits", help="Split file (splits.toml).")
@@ -247,7 +254,8 @@ def _increment_factory(  # noqa: PLR0913 - the inputs of an increment
     sources = visible_sources(data, docs)
     forbidden = held_out_digests(data)
     record = run_record(settings, scorer, splits, backend.image_id())
-    brief = BRIEF.read_text("utf-8")
+    brief = brief_for(scorer).read_text("utf-8")
+    prepare = prepare_command(scorer.level, settings_path.read_text("utf-8"))
 
     def evaluate(candidates: Path, evaluation: Path) -> RoundOutcome:
         result = run_round(
@@ -266,6 +274,7 @@ def _increment_factory(  # noqa: PLR0913 - the inputs of an increment
             token=token,
             run_record=record,
             brief=brief,
+            prepare=prepare,
             cap=cap,
             log=lambda message: typer.echo(message, err=True),
         )
@@ -276,7 +285,13 @@ def _increment_factory(  # noqa: PLR0913 - the inputs of an increment
 def run_record(
     settings: ProposerSettings, scorer: Settings, splits: Path, image_id: str
 ) -> dict[str, str]:
-    """What a run depends on; an increment refuses a state recorded otherwise."""
+    """What a run depends on; an increment refuses a state recorded otherwise.
+
+    The brief is the one of the settings' locality level. At level `file`
+    the record has exactly the keys it had before the locality gate, so the
+    code of that time can still continue a state the new code continued.
+    """
+    level = {} if scorer.level == "file" else {LEVEL_KEY: scorer.level}
     return {
         "image": settings.image_tag,
         "image_id": image_id,
@@ -287,7 +302,10 @@ def run_record(
         "proposers_config_sha256": settings.sha256,
         "scorer_config_sha256": scorer.sha256,
         "split_sha256": hashlib.sha256(splits.read_bytes()).hexdigest(),
-        "brief_sha256": hashlib.sha256(BRIEF.read_bytes()).hexdigest(),
+        **level,
+        "brief_sha256": hashlib.sha256(
+            brief_for(scorer).read_bytes()
+        ).hexdigest(),
         "evaluation_ledger": "evaluation/ledger.jsonl",
     }
 
@@ -356,6 +374,9 @@ def check(
         settings,
         visible_sources(layout, docs_dir(DEFAULT_DOCS, settings)),
         held_out_digests(layout),
+        presets={
+            level: path.read_text("utf-8") for level, path in PRESETS.items()
+        },
         keep=keep,
     )
     _emit(result)

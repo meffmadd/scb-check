@@ -71,14 +71,23 @@ from autoresearch.proposers.uploads import guard
 from autoresearch.proposers.uploads import stage
 from autoresearch.scorer.gates import FORMAT
 from autoresearch.scorer.ledger import Ledger
+from autoresearch.scorer.settings import Settings
 from autoresearch.scorer.state import ExperimentState
 from autoresearch.scorer.store import write_bytes
 from autoresearch.scorer.store import write_json
 
-DEFAULT_STATE = Path("autoresearch/out/proposers")
+DEFAULT_STATE = Path("autoresearch/out/proposers-file")
 BRIEF = Path(__file__).resolve().parent / "brief.md"
 BRIEF_KEY = "brief_sha256"
 BRIEF_CHANGES = "brief_changes.jsonl"
+# The brief of each locality level (#42): `brief.md` at level `file`; the
+# others are `brief.md` with the level's passages, the experimenter's text,
+# and without the two sentences #41 added for level `file` only.
+BRIEFS = {
+    "file": BRIEF,
+    "function": BRIEF.with_name("brief.function.md"),
+    "line": BRIEF.with_name("brief.line.md"),
+}
 EXIT_CAP = 3
 EXIT_LEAK = 4
 EXIT_RUNS_FAILED = 5
@@ -127,6 +136,53 @@ _WEB_BLOCKS = frozenset(
     {"server_tool_use", "web_search_tool_result", "web_fetch_tool_result"}
 )
 PREPARE = ("preflight", "--prepare")
+
+
+def brief_for(scorer: Settings) -> Path:
+    """The brief of the settings' level; refuses settings it would misstate.
+
+    `brief.md` tells proposers the first failed gate, the level briefs every
+    failed gate; `brief.line.md` says that each match covers one line.
+    """
+    level = scorer.level
+    if level == "file" and scorer.all_failed_gates:
+        raise ValueError(
+            "brief.md tells proposers the first failed gate only; level "
+            "file runs without [verdicts] all_failed_gates"
+        )
+    if level != "file" and not scorer.all_failed_gates:
+        raise ValueError(
+            f"brief.{level}.md tells proposers every failed gate; set "
+            "[verdicts] all_failed_gates = true"
+        )
+    if (
+        scorer.locality is not None
+        and level == "line"
+        and scorer.locality.max_match_lines != 1
+    ):
+        raise ValueError(
+            "brief.line.md says each match covers one line; reword it "
+            "before running with max_match_lines = "
+            f"{scorer.locality.max_match_lines}"
+        )
+    return BRIEFS[level]
+
+
+# Only run records of levels `function` and `line` hold the level; a record
+# without it (all records before the locality gate) is level `file`.
+LEVEL_KEY = "locality_level"
+
+
+def prepare_command(level: str, settings_text: str) -> tuple[str, ...]:
+    """The preflight preparation at every sync, with the experiment's settings.
+
+    At level `file` it is unchanged, so an image built before the locality
+    gate keeps working; at other levels the scorer settings are passed as
+    text, and preflight keeps them in its cache for its reports.
+    """
+    if level == "file":
+        return PREPARE
+    return (*PREPARE, "--settings-text", settings_text)
 
 
 class LimitReachedError(RuntimeError):
@@ -184,6 +240,7 @@ class Increment:
     token: str
     run_record: Mapping[str, str]
     brief: str
+    prepare: tuple[str, ...] = PREPARE
     cap: int | None = None
     # Continue a state whose run record differs only in the brief's digest.
     accept_new_brief: bool = False
@@ -330,7 +387,7 @@ class _Steps:
                 self.increment.log(f"creating sandbox {name}")
                 self.backend.create(name)
             try:
-                sync_sandbox(self.backend, name, folder)
+                sync_sandbox(self.backend, name, folder, self.increment.prepare)
             except Exception as exc:  # noqa: BLE001 - any failure: start over
                 # A sandbox that did not sync is never reused: recreate it
                 # from the saved state, once.
@@ -339,7 +396,7 @@ class _Steps:
                 )
                 self.backend.delete(name)
                 self.backend.create(name)
-                sync_sandbox(self.backend, name, folder)
+                sync_sandbox(self.backend, name, folder, self.increment.prepare)
 
     def proposer_dir(self, proposer: str) -> Path:
         return self.work / "proposers" / proposer
@@ -642,7 +699,12 @@ def fetch(backend: Backend, name: str, target: Path, take: int) -> _Download:
     return _Download(folder=target, report=report)
 
 
-def sync_sandbox(backend: Backend, name: str, staged: Path) -> None:
+def sync_sandbox(
+    backend: Backend,
+    name: str,
+    staged: Path,
+    prepare: Sequence[str] = PREPARE,
+) -> None:
     """Replace the sandbox's working directory and /tmp with a staged upload.
 
     Stops every process a proposer left, wipes both, uploads, places the
@@ -673,7 +735,7 @@ def sync_sandbox(backend: Backend, name: str, staged: Path) -> None:
             f"after the sync, sandbox {name} does not hold exactly the "
             f"upload; first differences: {', '.join(differ)}"
         )
-    _run_program(backend, name, PREPARE)
+    _run_program(backend, name, prepare)
 
 
 def _run_program(backend: Backend, name: str, argv: Sequence[str]) -> str:
@@ -804,7 +866,17 @@ def _check_run_record(
     """
     if current is None or not (current / "run.json").is_file():
         return None
-    saved = json.loads((current / "run.json").read_text("utf-8"))
+    saved = {
+        LEVEL_KEY: "file",
+        **json.loads((current / "run.json").read_text("utf-8")),
+    }
+    record = {LEVEL_KEY: "file", **record}
+    if saved[LEVEL_KEY] != record[LEVEL_KEY]:
+        raise RunRecordError(
+            f"this state was started at locality level {saved[LEVEL_KEY]!r} "
+            f"and --settings give level {record[LEVEL_KEY]!r}; pass the "
+            "settings the state was started with, or another --state"
+        )
     differ = sorted(
         key for key in {*saved, *record} if saved.get(key) != record.get(key)
     )

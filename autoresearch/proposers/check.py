@@ -21,7 +21,9 @@ guard) and checks:
   and scb-check's own boundary finds a match through its fallback;
 - `preflight`: a hand-written candidate passes `format` and gets a report
   without τ, while modules planted in the working directory and the user
-  site that would shadow the tool's own are not imported;
+  site that would shadow the tool's own are not imported; prepared with the
+  settings of each locality preset (`config.function.toml`,
+  `config.line.toml`), the report shows the `locality` counts of that level;
 - `network`: no program but Claude Code reaches any host (example.com,
   pypi.org, and api.anthropic.com from python are all blocked);
 - `token_route`: a fake value sent on standard input arrives in the
@@ -47,13 +49,16 @@ from __future__ import annotations
 
 import hashlib
 import subprocess
+from collections.abc import Mapping
 from collections.abc import Sequence
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
 from autoresearch.proposers import layout as sandbox
+from autoresearch.proposers.increment import PREPARE
 from autoresearch.proposers.increment import fetch
+from autoresearch.proposers.increment import prepare_command
 from autoresearch.proposers.increment import sync_sandbox
 from autoresearch.proposers.remote import STOP
 from autoresearch.proposers.remote import program
@@ -191,15 +196,19 @@ for url in {_URLS!r}:
 """
 
 
-def check_sandbox(
+def check_sandbox(  # noqa: PLR0913 - the inputs of a check
     backend: OpenShell,
     settings: ProposerSettings,
     sources: Sources,
     forbidden: frozenset[str],
     *,
+    presets: Mapping[str, str] | None = None,
     keep: bool = False,
 ) -> dict[str, Any]:
-    """Create, sync and check a throwaway sandbox; see the module doc."""
+    """Create, sync and check a throwaway sandbox; see the module doc.
+
+    `presets` maps each locality level to its settings text.
+    """
     name = settings.check_sandbox
     checks: dict[str, dict[str, Any]] = {}
     backend.create(name)
@@ -219,7 +228,7 @@ def check_sandbox(
                 probe, backend, name, sources, forbidden, Path(scratch)
             )
             checks["ast_grep"] = _ast_grep(probe)
-            checks["preflight"] = _preflight(probe)
+            checks["preflight"] = _preflight(probe, presets or {})
             checks["network"] = _network(probe)
             checks["token_route"] = _token_route(probe, backend, name)
             checks["processes_stopped"] = _processes(probe, backend, name)
@@ -399,10 +408,22 @@ def _ast_grep(probe: _Probe) -> dict[str, Any]:
     }
 
 
-def _preflight(probe: _Probe) -> dict[str, Any]:
+def _preflight(probe: _Probe, presets: Mapping[str, str]) -> dict[str, Any]:
     probe.shell(_CANDIDATE)
     probe.shell(_SHADOW)
     status, text = probe(("preflight", "outbox/1"))
+    levels = {}
+    for level, settings in sorted(presets.items()):
+        prepared, _ = probe(prepare_command(level, settings))
+        shown, report = probe(("preflight", "outbox/1"))
+        levels[level] = {
+            "ok": prepared == 0
+            and shown == 0
+            and f"locality (level {level})" in report
+            and "τ" not in report,
+            "report": report.splitlines(),
+        }
+    probe(PREPARE)
     probe.shell(
         "rm -rf outbox/1 autoresearch scb_check .local sitecustomize.py"
     )
@@ -410,10 +431,13 @@ def _preflight(probe: _Probe) -> dict[str, Any]:
         "ok": status == 0
         and "format: passes" in text
         and "Flagged share per checkpoint" in text
+        and "locality (level" not in text
         and "τ" not in text
-        and "SHADOWED" not in text,
+        and "SHADOWED" not in text
+        and all(level["ok"] for level in levels.values()),
         "shadow_modules_ignored": "SHADOWED" not in text,
         "report": text.splitlines(),
+        "levels": levels,
     }
 
 

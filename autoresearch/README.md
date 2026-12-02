@@ -18,11 +18,19 @@ sandboxes that see only the training problem and the visible clean project,
 driven one increment at a time by a plain script. See
 [Run the proposers](#run-the-proposers).
 
+Slice 4 (#42) adds the **locality gate**: a rule must be decidable from one
+function (level `function`) or from the lines it flags (level `line`).
+Each level is a preset with its own settings file and its own state; level
+`file`, the unrestricted experiment, stays the default. See
+[The locality gate](#the-locality-gate).
+
 Everything the scorer writes goes under `autoresearch/out/`, which is
 gitignored. Never commit stores, reports, ledgers, the clean corpus or
 benchmark code. Two generated files are committed:
 [`splits.toml`](splits.toml) (names, versions and counts only) and the
-thresholds in [`config.toml`](config.toml).
+thresholds in [`config.toml`](config.toml) (with its locality presets
+[`config.function.toml`](config.function.toml) and
+[`config.line.toml`](config.line.toml)).
 
 ## Build the store
 
@@ -221,13 +229,16 @@ uv run python -m autoresearch.scorer round CANDIDATES_DIR --state autoresearch/o
    round stops).
 3. Rule contents that flag identical validation lines are merged and share
    one evaluation and verdict. Contents that flag no validation line are
-   never merged.
+   never merged. At levels `function` and `line` each content's locality is
+   measured on its own first, and only contents with the same locality
+   outcome are merged, so a local rule is never judged by a non-local twin.
 4. Groups run best-first by their own mean τ over the validation series
    where they fire, through the gates below; the first failure is the
    verdict.
 
 | Gate | Passes when (thresholds in `config.toml`) |
 |---|---|
+| `locality` | only at levels `function` and `line`: at least 95% of its validation matches are found again when their fragment is scanned alone, and the fragments add at most 5% extra matches (see [The locality gate](#the-locality-gate)); at level `file` it is not applied and not listed |
 | `novelty` | at least 50% of its flagged validation lines (distinct contents) are flagged by no native rule and no accepted auto rule |
 | `clean-ratio` | its validation rate is at least 2× its gate clean rate; a clean rate of 0 passes |
 | `support` | it flags a line in at least 5 validation series |
@@ -243,7 +254,11 @@ the final stops before scoring instead of letting every rule pass
 The round writes:
 
 - `state/verdicts/round-NNNN.json`: each candidate's name and `accepted` or
-  the gate name, nothing else;
+  the first failed gate; at levels `function` and `line` also, for each
+  candidate evaluated in this round, its locality `survival` and `extra`
+  shares and, for a rejected one, `failed_gates`. The file is for the
+  experimenter: proposers see verdicts only, through `verdicts.jsonl`,
+  which carries no numbers;
 - `state/rules/<rule id>/`: accepted rules with their fixtures;
 - `state/ledger.jsonl` (never shown to proposers): one `format` record per
   rejected folder (with `final`), one `evaluation` record per evaluated group with every
@@ -278,7 +293,7 @@ uv run python -m autoresearch.scorer final --state autoresearch/out/state --i-un
 ```
 
 After a proposer run, pass the proposers' evaluation state instead:
-`--state autoresearch/out/proposers/current/evaluation` (see
+`--state autoresearch/out/proposers-file/current/evaluation` (see
 [The whole experiment, in order](#the-whole-experiment-in-order)).
 
 It refuses to run when the ledger holds a final record, checks its
@@ -298,6 +313,147 @@ and a `final` ledger record:
   ratio, one example match) and the share of rules whose own test τ is
   positive.
 
+### The locality gate
+
+The first proposer run accepted only rules that depend on the rest of the
+file: copies of a node in an earlier function, and ordinary patterns after
+the 30th definition of a module. The locality gate (#42) asks instead for
+rules that can judge a single edit. It is defined by behaviour, not by
+banned ast-grep keywords ([`scorer/locality.py`](scorer/locality.py)): cut
+each match out of its file, scan the fragment alone, and require the match
+to come back.
+
+On every distinct content of the validation store (the contents the other
+gates use), the rule is scanned on the whole file and on the file's
+fragments, and matches are compared by rule id, first line and last line:
+
+- **survival**: whole-file matches found again in their own fragment,
+  divided by whole-file matches; at least `min_survival` (0.95);
+- **extra**: matches the fragments have and the whole-file scan has not,
+  divided by whole-file matches; at most `max_extra` (0.05). Without it, a
+  rule of the form "pattern P and nothing like it elsewhere in the file"
+  would keep every match in any fragment.
+
+A rule without any whole-file match passes `locality` (it fails `support`).
+The gate comes right after `format`; its values go to the ledger (for
+rule contents merged into one group, its representative's), and the
+round's verdict file shows each candidate's survival and extra shares.
+
+| Level | Fragment of a match | Scanned for the extra share |
+|---|---|---|
+| `file` | none: the gate is not applied and not listed | – |
+| `function` | its unit: the outermost function holding it (decorators included; a method is its own unit, not its class); else the smallest piece holding it that holds no function: a statement in the module or a class body (comments included), a class without methods, or a class header (decorators to the colon), wherever the class sits. A statement that holds functions (a module-level `if`, `try` or `with` around definitions) is no unit; its header lines (`if ...:`, `else:`, `except ...:`) and the statements of its blocks are, and so are those of every `case` of a `match` that holds functions. The fragment is the file with every line blanked except the unit's lines and the header lines (`class X(...):`) of the classes around it, so line numbers stay the same. So a match that spans a function other than its own unit (a class with methods, a block of definitions, the whole module) has no unit and does not survive, and a match on the header of a class outside any function never sees the class body (a class defined inside a function has no header unit: its unit is the function, body included) | every unit of every file. A header unit's fragment is a class (or block) cut down to its header; a match of that cut node itself (it starts where the class, its decorators or the block statement start, and ends with the header) is the gate's artefact and does not count as extra |
+| `line` | its own lines, with their common indentation removed so that an indented statement parses; fragment lines map back to file lines. A match longer than `max_match_lines` (1) does not survive | every window of 1 to `max_match_lines` lines of every file that starts and ends on a non-blank line and holds no line of a string spanning several lines (docstring lines are text; a line that opens such a string after code, like an assignment, stays a code line; comment lines are windows). So code on a later line of such a string has no window: after its closing quotes (`""", x == None)`, `"""; print(x)`) or in an f-string's `{...}` on an inner line. Its matches are lost (they count against the rule) and it adds no extra |
+
+- **Contents the gate cannot cut.** A content that ast-grep does not read
+  whole has no units and no windows, at either level: none of its matches
+  survives and it adds no fragment, so a rule cannot pass by matching
+  mostly in such files. That is a content that is not valid UTF-8
+  (scb-check keeps it, read with replacement characters; ast-grep skips the
+  file). The same holds for a content whose tree-sitter-python tree has an
+  error; scb-check leaves most of those out of a store, but a file whose
+  line breaks are lone carriage returns parses for scb-check (universal
+  newlines) and not for tree-sitter. A lone carriage return inside a
+  comment or string changes nothing: ast-grep and the gate both count line
+  feeds, so such a content is cut like any other. The
+  ledger records `unusable_contents` and `unusable_matches`.
+- **Clause headers at level `function`.** The header of a clause of a
+  module-level block around definitions is cut alone, so a rule that needs
+  the clause node itself loses its match there:
+  `kind: identifier, regex: ^Exception$, inside: except_clause` on
+  `except (ImportError, Exception):` (1 match, none survives), or a string
+  in a `case` pattern. Conditions in `if`, `elif`, `while`, `for` and
+  `with` headers still match. Blocks without functions are whole units and
+  keep their clauses.
+- **Lone clauses at level `line`.** Cut out alone, a one-line `elif`,
+  `else` or `except` clause, or a line from the middle of a multi-line
+  expression, parses into error nodes or into a different statement. A
+  rule that matches the clause itself (`kind: elif_clause`,
+  `kind: except_clause`) does not survive; a pattern inside such a line (a
+  comparison in an `elif` condition) still matches. `return`, `yield` and
+  `await` outside a function parse cleanly.
+- **Cost.** Fragments depend only on the content, so each store writes them
+  once under `locality/` (by level), named by their SHA-256, and every rule
+  scans the distinct fragments once. A rule costs one whole-file scan and
+  one scan of all fragments.
+
+The `[locality]` table of the settings file holds `level` (`function` or
+`line`), `min_survival`, `max_extra` and `max_match_lines` (used at level
+`line` only; wrapped statements may call for a larger value, decided
+before a run). A settings file without the table is level `file`, so
+[`config.toml`](config.toml) is unchanged. The presets
+[`config.function.toml`](config.function.toml) and
+[`config.line.toml`](config.line.toml) are `config.toml` plus the table
+(a test keeps them equal outside it).
+
+Each level is a preset with a state of its own: experiments at different
+levels never share state, sandboxes, accepted rules or history.
+
+```bash
+uv run python -m autoresearch.proposers increment --settings autoresearch/config.function.toml --state autoresearch/out/proposers-function
+uv run python -m autoresearch.proposers increment --settings autoresearch/config.line.toml --state autoresearch/out/proposers-line
+```
+
+- The run record holds the level (`locality_level`) and the digest of the
+  settings; an increment whose `--settings` differ from the state's refuses
+  to run and names both levels. A run record written before the gate has
+  no level and counts as level `file`, so a state started with
+  `config.toml` continues with it.
+- **Every failed gate.** With `[verdicts] all_failed_gates = true` (set in
+  both presets, absent from `config.toml`), a proposer is told `accepted`
+  or the names of every gate a candidate failed, in gate order and without
+  numbers (`novelty, trend`), in `verdicts.jsonl` and in `run_round`'s
+  returned verdicts. Every gate is measured whatever failed before it, as
+  before: novelty against the native rules and the rules accepted so far,
+  support and trend on the series where the rule fires (a rule that flags
+  nothing fails both; locality and novelty pass it vacuously). A `format`
+  rejection is still just `format`. The ledger's `verdict` stays the first
+  failed gate, so counters and tools are unchanged; evaluations and rounds
+  add `failed_gates`. A resubmitted rule is told the recorded list. At
+  level `file` nothing changes.
+- Proposers get the brief of the level: [`brief.md`](proposers/brief.md) at
+  level `file`, [`brief.function.md`](proposers/brief.function.md) and
+  [`brief.line.md`](proposers/brief.line.md) otherwise. Each is `brief.md`
+  without the two sentences #41 added for level `file` only ("A rule may
+  not depend on how large the file is or on how far down the file the code
+  sits." and "A new rule that reuses the mechanism of an accepted rule with
+  a different pattern adds little. Look for a different kind of problem
+  instead."), with five changes: a sentence ending "What we are looking for",
+  `locality` as gate 2, a sentence in "Consequences worth thinking about",
+  "You are told `accepted` or the names of all gates that failed", and the
+  locality check added to preflight's list. A test pins the passages and
+  keeps the rest word for word. The level `function` wording was approved
+  by the experimenter on 2026-12-01, the level `line` wording on
+  2026-12-02 (with the gate sentence naming the extra matches, and a
+  sentence saying that a rule on an `elif`, `else` or `except` line
+  fails). A change of wording is
+  an edit of the brief file (and of the test's passage table); a state
+  already started at that level continues only with `increment
+  --accept-new-brief` (the run record holds the digest of the level's
+  brief, and only that brief's change is accepted).
+  `increment` refuses settings a brief would misstate: a level brief
+  without `all_failed_gates`, `brief.md` with it, and `brief.line.md`
+  ("each match covers one line") with `max_match_lines` other than 1,
+  which needs the line brief reworded first.
+- `preflight` shows the gate's counts on `train/mvvault/` and `clean/nox/`
+  with the experiment's level and thresholds. The settings reach it as
+  text in the preparation command of every sync (`preflight --prepare
+  --settings-text ...`); the upload itself is unchanged.
+- **One final for all presets.** The final evaluation marks the test and
+  final stores as used before it scores, and no later final opens them. So
+  the presets share one final run, whose form is decided later; a second
+  preset cannot get a final of its own. `final` is unchanged.
+
+Measured with ast-grep 0.42.1 on the code proposers see (train `mvvault`
+and `nox`, 35 distinct contents): at level `function` every native rule
+with matches keeps all of them, with no extra match (65 rules, 1,264
+matches), and the 22 rules accepted so far by the unrestricted run keep
+none (1,247 matches). At level `line` with `max_match_lines = 1`,
+387 of the 1,264 native matches survive (31%; multi-line matches and rules
+that read a neighbouring statement or their enclosing function lose theirs,
+and the prototype's 64% allowed matches of any length), the fragments add
+37 extra native matches, and the accepted rules keep none.
+
 ## Run the proposers
 
 `python -m autoresearch.proposers` (code in [`proposers/`](proposers/)) runs
@@ -307,7 +463,9 @@ Code run with the [brief](proposers/brief.md) in each (in parallel), takes up
 to 5 candidates per outbox by number, runs a round (#40) on them and saves
 the new state. It never calls `final`. Settings (proposers, candidates per
 proposer, minutes per run, model, effort, the pinned versions) are in
-[`proposers.toml`](proposers.toml).
+[`proposers.toml`](proposers.toml). The scorer settings (`--settings`)
+choose the locality level, and with it the brief; see
+[The locality gate](#the-locality-gate).
 
 ### The whole experiment, in order
 
@@ -315,6 +473,9 @@ The experimenter's steps, each explained in the section named. Only steps 3
 and 4 use the subscription token; step 7 revokes it.
 
 1. **Build and check the image** ([Build and check the image](#build-and-check-the-image)).
+   This builds `autoresearch-proposer:2`, whose preflight knows the
+   locality gate. Never rebuild `autoresearch-proposer:1` while the
+   unrestricted experiment it started continues (see step 4).
 
    ```bash
    uv run python -m autoresearch.proposers image
@@ -351,54 +512,87 @@ and 4 use the subscription token; step 7 revokes it.
    uv run python -m autoresearch.proposers cleanup --proposers /tmp/pilot.toml --state autoresearch/out/pilot --discard-state
    ```
 
-4. **Run increments** ([Run increments](#run-increments)). Exit status 75
+   To pilot a locality level, add its settings to the `increment` line, for
+   example `--settings autoresearch/config.function.toml`, and read the
+   brief at the start of the transcript.
+
+4. **Run increments** ([Run increments](#run-increments)), one preset at a
+   time or side by side, each with its own state. Exit status 75
    means a proposer hit the subscription limit: the increment was discarded
    and the same command can be run again later. Exit status 4 means the
    token came back from a sandbox: the increment was discarded; read
    [The token](#the-token) before running again. Exit status 5 means every
    run failed without a candidate (often a bad or expired token): read the
-   transcripts under `autoresearch/out/proposers/attempts/`. Any other
+   transcripts under `autoresearch/out/proposers-file/attempts/`. Any other
    failure exits 2; see [Run increments](#run-increments). Repeat until the budget or
    the cap is used up.
 
+   At level `function` or `line`:
+
    ```bash
-   uv run python -m autoresearch.proposers increment --count 5 --cap 120
+   uv run python -m autoresearch.proposers increment --settings autoresearch/config.function.toml --state autoresearch/out/proposers-function --count 5 --cap 120
+   uv run python -m autoresearch.proposers increment --settings autoresearch/config.line.toml --state autoresearch/out/proposers-line --count 5 --cap 120
    ```
 
-   *Optional: change the brief mid-experiment.* Edit
-   [`proposers/brief.md`](proposers/brief.md) between increments, then add
-   `--accept-new-brief` to the next run, once. Without it the increment
+   The unrestricted experiment under `autoresearch/out/proposers-file` was
+   started on image `autoresearch-proposer:1` with the `proposers.toml` of
+   commit `767dc1e`, and its run record holds both. It continues on them,
+   unchanged, with that file's bytes. Its run record also holds the digest
+   of the brief it last ran with: the first increment after `brief.md`
+   gained #41's two sentences needs `--accept-new-brief`, once (without it
+   the increment refuses with exit status 2 and changes nothing; if the
+   state already continued with the new brief, the option does nothing).
+   The later ones run without it:
+
+   ```bash
+   git show 767dc1e:autoresearch/proposers.toml > autoresearch/out/proposers-v1.toml
+   uv run python -m autoresearch.proposers increment --proposers autoresearch/out/proposers-v1.toml --accept-new-brief --count 5 --cap 120
+   uv run python -m autoresearch.proposers increment --proposers autoresearch/out/proposers-v1.toml --count 5 --cap 120
+   ```
+
+   A new unrestricted experiment, on image 2, is plain
+   `increment --count 5 --cap 120` with another `--state`.
+
+   *Optional: change the brief mid-experiment.* Edit the brief of the
+   state's level ([`proposers/brief.md`](proposers/brief.md) at level
+   `file`, `brief.function.md` or `brief.line.md` otherwise) between
+   increments, then add `--accept-new-brief` to the state's next run, once,
+   with its usual options. Without it the increment
    refuses the changed brief (exit status 2). The option accepts a changed
    brief only: a changed image, version, model, effort, setting or split is
-   still refused. The change is recorded in
-   `autoresearch/out/proposers/current/brief_changes.jsonl` (see
+   still refused. The change is recorded in the state's
+   `current/brief_changes.jsonl` (see
    [Run increments](#run-increments)). Before running, check that every
    path and command the new brief names still exists in a synced sandbox:
    `uv run pytest tests/autoresearch/test_proposers_preflight.py`.
 
    ```bash
-   uv run python -m autoresearch.proposers increment --accept-new-brief --count 5 --cap 120
+   uv run python -m autoresearch.proposers increment --settings autoresearch/config.function.toml --state autoresearch/out/proposers-function --accept-new-brief --count 5 --cap 120
    ```
 
-5. **Delete the sandboxes**, keeping the saved state.
+5. **Delete the sandboxes** of each state, keeping the saved state.
 
    ```bash
    uv run python -m autoresearch.proposers cleanup
+   uv run python -m autoresearch.proposers cleanup --state autoresearch/out/proposers-function
+   uv run python -m autoresearch.proposers cleanup --state autoresearch/out/proposers-line
    ```
 
 6. **Run the final evaluation, once**
    ([The final evaluation](#the-final-evaluation)). It cannot be repeated:
    it marks the test and final stores as used before it scores. The state is
    the proposers' evaluation state, not the `autoresearch/out/state` of
-   hand-run rounds.
+   hand-run rounds. All presets share this one run: a second preset cannot
+   get a final of its own, and how the presets share it is decided later
+   (see [The locality gate](#the-locality-gate)).
 
    ```bash
-   uv run python -m autoresearch.scorer final --state autoresearch/out/proposers/current/evaluation --i-understand-this-runs-once
+   uv run python -m autoresearch.scorer final --state autoresearch/out/proposers-file/current/evaluation --i-understand-this-runs-once
    ```
 
-   The result is in `autoresearch/out/proposers/current/evaluation/final/`,
+   The result is in `autoresearch/out/proposers-file/current/evaluation/final/`,
    and the accepted rules to read are in
-   `autoresearch/out/proposers/current/evaluation/rules/`.
+   `autoresearch/out/proposers-file/current/evaluation/rules/`.
 
 7. **Revoke the token.** The proposers could read it inside their sandboxes
    (see [The token](#the-token)), so revoke it when the experiment is over,
@@ -457,7 +651,9 @@ uv run python -m autoresearch.proposers image   # docs, build context, docker bu
 uv run python -m autoresearch.proposers check   # throwaway sandbox, scripted checks
 ```
 
-`image` builds `autoresearch-proposer:1` from
+`image` builds `autoresearch-proposer:2` (the tag in `proposers.toml`;
+tag 1, from before the locality gate, runs the unrestricted experiment and
+is not rebuilt) from
 [`proposers/image/Dockerfile`](proposers/image/Dockerfile): Ubuntu 24.04
 (OpenShell's base, by digest), Python 3.12, scb-check at the pinned commit
 of `main` with ast-grep from its Python package in `/opt/venv`, the
@@ -497,7 +693,8 @@ checks (details in [`proposers/check.py`](proposers/check.py)):
   ast-grep through its own fallback;
 - a preflight report on a hand-written candidate, with modules planted to
   shadow the tool's own (in the working directory and the user site) not
-  imported;
+  imported, and, prepared with each locality preset's settings, a report
+  with that level's `locality` counts;
 - that python reaches no host, not even the Anthropic API;
 - that a value sent on standard input arrives intact and appears in no
   sandbox log;
@@ -541,15 +738,16 @@ subscription limit, the increment was discarded, and the command can simply
 be run again later; 130 interrupted, nothing saved. Each of them ends a
 `--count` loop. An increment in which only some runs failed is saved.
 
-The default state is `autoresearch/out/proposers`:
+The default state is `autoresearch/out/proposers-file`:
 
 ```
 current -> generations/NNNN    the saved state
 generations/NNNN/              the current and, until it is validated, the previous one
   manifest.json                SHA-256 of every file, checked by the next increment
   run.json                     image ID, Claude Code version, scb-check commit,
-                               model, effort, digests of proposers.toml,
-                               config.toml, splits.toml and the brief
+                               model, effort, locality level, digests of
+                               proposers.toml, the scorer settings,
+                               splits.toml and the level's brief
   progress.json                increments, evaluated, accepted, dry streak
   history.jsonl                every submitted candidate: increment, proposer,
                                number, rule text, verdict (no numbers)
@@ -581,7 +779,9 @@ The brief is the one exception that can be allowed. It steers the search
 but does not change how candidates are judged, so a state can carry on with
 a new brief: its accepted rules, history and the proposers' notes stay.
 `increment --accept-new-brief` runs an increment whose run record differs
-from the saved one **only** in the brief's digest; any other difference is
+from the saved one **only** in the brief's digest (the digest of the brief
+of the state's level, so an edit of another level's brief changes nothing
+for it); any other difference is
 still refused, with or without the option, and with an unchanged brief the
 option does nothing. The change is recorded in the generation the increment
 commits, in `brief_changes.jsonl`, one JSON line per change:
@@ -600,7 +800,7 @@ still the recorded one, and the same command can be run again. With
 find the new brief recorded.
 
 The final evaluation, run once by the experimenter, reads the evaluation
-state: `final --state autoresearch/out/proposers/current/evaluation`.
+state: `final --state autoresearch/out/proposers-file/current/evaluation`.
 
 ### Sandboxes
 
@@ -696,9 +896,14 @@ the native ids and the ids in `accepted/` as taken ids, and then, if the rule
 file can be scanned, reports on the data the proposer sees: the lines the rule
 flags in `train/mvvault/` and the share already flagged by native or accepted
 rules, its rate there and in `clean/nox/`, and the flagged share at each
-checkpoint of both training series. It prints no τ and no verdict of a
-hidden gate. It works on stores it builds from the sandbox's own files
-(`preflight --prepare`, run at every sync).
+checkpoint of both training series. At a locality level other than `file`
+it adds the `locality` counts on `train/mvvault/` and `clean/nox/`
+(matches, matches that survive, extra matches) with the level's
+thresholds, measured as the gate measures them on validation. It prints no
+τ and no verdict of a hidden gate. It works on stores it builds from the
+sandbox's own files (`preflight --prepare`, run at every sync, which also
+passes the experiment's scorer settings at levels other than `file`;
+without them preflight uses the image's `config.toml`).
 
 ### A pilot
 
@@ -778,6 +983,40 @@ In the pilot's transcript, confirm that no web tool was available or used:
   training code would be refused.
 - **Rule ids.** The brief says an id starts with `auto-`; `format` also
   requires lowercase hyphenated words. Preflight reports a violation.
+- **Class rules at level `function`.** A rule whose match is the class
+  node of a class with methods has no unit and fails (the class holds
+  functions). A proposer who means a property of the class header must
+  match the header's parts (`argument_list`, the name, a decorator), not
+  the class node; class nodes of classes without methods are fine
+  (`empty-exception-subclass` passes). The approved function brief does
+  not say this; it is the experimenter's call whether to add it.
+- **Locality artefacts at level `line`.** A line cut out of context can
+  parse as a statement of its own: a line from the middle of a call
+  (`comprehension-used-but-ignored-result`, 10 extra matches on the visible
+  code) or a class header alone (`empty-exception-subclass`, 26). These
+  count as extra, as they would when the rule is run on one edited line.
+  At level `function`, only the cut node of a header fragment is exempt.
+- **Fragment size at level `function`.** A fragment is masked in place,
+  so it is as long as the file up to its unit's end: a module of n
+  top-level statements costs about n²/2 blank lines of fragments. Typical
+  files are small; a module of tens of thousands of statements would make
+  the cache large.
+- **What locality cannot see.** Measured with the review's probes:
+  `nthChild` inside one growing function (a dispatcher that gains a branch
+  per feature) passes at level `function` (10 of 10 matches survive, no
+  extra); a rule that mixes a local alternative with a file-level one
+  stays under the thresholds when the file-level part is rare (1 such
+  match in 151 passes; 3 in 45 fails). Signals inside one function that
+  correlate with module size (a function referencing many module
+  constants) and names that only appear in late features pass too;
+  `trend` and `clean-ratio` have to stop them. Functions nested in one
+  outer function share its unit, so a rule that compares them passes: a
+  literal copied between `load` and `save` defined inside `def main():`,
+  or between two methods of a class defined inside a function, survives
+  (1 of 1 match, no extra). So the approved function brief's sentence "A
+  rule that compares a function with another one, or that looks at the
+  position in the module, will fail `locality`" does not hold for
+  functions nested in one outer function; the brief is unchanged.
 - **Scratch space.** `work/` is saved and uploaded in full at every
   increment, within its limits (see
   [What comes back](#what-comes-back-and-its-limits)). The upload guard

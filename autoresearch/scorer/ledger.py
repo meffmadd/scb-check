@@ -114,6 +114,19 @@ class Ledger:
         }
         return {**answers, **self.verdicts()}
 
+    def failed_gates(self) -> dict[str, list[str]]:
+        """Every failed gate per evaluated rule content digest, where recorded.
+
+        Only evaluations of a run that tells proposers every failed gate
+        record the list; the others hold the first in `verdict`.
+        """
+        return {
+            digest: list(record["failed_gates"])
+            for record in self.records()
+            if record["kind"] == "evaluation" and "failed_gates" in record
+            for digest in record["digests"]
+        }
+
     def accepted(self) -> dict[str, str]:
         """Rule id per accepted rule content digest (the representative's)."""
         return {

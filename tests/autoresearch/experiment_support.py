@@ -15,6 +15,7 @@ by `auto-clean-only`, which flags nothing on validation).
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -156,8 +157,18 @@ class Run:
         return [r for r in self.state.ledger.records() if r["kind"] == kind]
 
 
-def write_settings(path: Path, **overrides: object) -> Settings:
-    """The committed thresholds with fewer resamples, a lower series minimum and overrides."""
+def write_settings(
+    path: Path,
+    locality: Mapping[str, object] | None = None,
+    *,
+    all_failed_gates: bool = False,
+    **overrides: object,
+) -> Settings:
+    """The committed thresholds with fewer resamples, a lower series minimum and overrides.
+
+    `locality` is the `[locality]` table; without it the level is `file`.
+    `all_failed_gates` writes the `[verdicts]` table of the presets.
+    """
     values: dict[str, dict[str, object]] = {
         "candidate": {
             "max_rule_lines": 30,
@@ -180,11 +191,15 @@ def write_settings(path: Path, **overrides: object) -> Settings:
     for key, value in overrides.items():
         section, name = key.split("__")
         values[section][name] = value
+    if all_failed_gates:
+        values["verdicts"] = {"all_failed_gates": True}
+    if locality is not None:
+        values["locality"] = dict(locality)
     text = ""
     for section, table in values.items():
         text += f"[{section}]\n"
         text += "".join(
-            f"{name} = {value!r}\n" for name, value in table.items()
+            f"{name} = {json.dumps(value)}\n" for name, value in table.items()
         )
     path.write_text(text, encoding="utf-8")
     return load_settings(path)
@@ -196,8 +211,12 @@ def build_experiment(
     test_counts: Counts = rising_on_test,
     final_clean: str | None = None,
     gate_extra: str | None = None,
+    code: Callable[[str, int], str] | None = None,
 ) -> Experiment:
-    """Write snapshots, clean projects and role stores under `root`."""
+    """Write snapshots, clean projects and role stores under `root`.
+
+    `code(problem, step)` replaces the generated validation and test code.
+    """
     snapshots = root / "snapshots"
 
     def write(name: str, text: str) -> Path:
@@ -209,7 +228,10 @@ def build_experiment(
     def series(manifest: str, problem: str, counts: Counts) -> dict[str, Path]:
         return {
             str(step): write(
-                f"{manifest}-{problem}-{step}", source(counts(problem, step))
+                f"{manifest}-{problem}-{step}",
+                source(counts(problem, step))
+                if code is None or problem == "mvvault"
+                else code(problem, step),
             )
             for step in STEPS
         }

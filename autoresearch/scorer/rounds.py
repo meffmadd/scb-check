@@ -8,15 +8,19 @@
    with the same rule content can differ in their fixtures.
 3. Well-formed rule contents that flag exactly the same validation lines are
    merged; the shortest rule text (then the lowest digest) represents them.
-   Contents that flag no validation line are not merged.
+   Contents that flag no validation line are not merged. At levels other
+   than `file`, every content's locality is measured first and contents
+   with different locality outcomes are not merged.
 4. Merged groups are ordered by their own mean τ over the validation series
    where they fire, highest first (ties by digest), and run through the
-   scored gates in that order, so `novelty` sees rules accepted earlier in
-   the same round.
+   scored gates in that order (`locality` first, at levels other than
+   `file`), so `novelty` sees rules accepted earlier in the same round.
 5. Accepted rules are staged in the state; the ledger gets one record per
    format rejection, one per evaluation and one for the round, appended at
    once (the commit point); then the staged rules are published and the
-   round's verdict file names each candidate with `accepted` or a gate name.
+   round's verdict file names each candidate with `accepted` or a gate name
+   (and, at levels other than `file`, the locality shares of each
+   evaluated candidate).
    An interrupted round is either fully recorded or not at all, and the
    next round starts by finishing or discarding what it left.
 
@@ -39,11 +43,13 @@ from autoresearch.scorer.binding import current_binding
 from autoresearch.scorer.binding import require_binding
 from autoresearch.scorer.gates import FORMAT
 from autoresearch.scorer.gates import OwnTrend
+from autoresearch.scorer.gates import failed_gates
 from autoresearch.scorer.gates import measure
 from autoresearch.scorer.gates import own_trend
 from autoresearch.scorer.gates import verdict
 from autoresearch.scorer.ledger import ACCEPTED
 from autoresearch.scorer.ledger import FinalLockError
+from autoresearch.scorer.locality import measure_locality
 from autoresearch.scorer.rates import clean_mean_rate
 from autoresearch.scorer.rates import native_lines
 from autoresearch.scorer.rates import rule_lines
@@ -123,8 +129,12 @@ def _run_round(
         fresh, _taken_ids(fresh, validation.native_rule_ids, accepted)
     )
     scannable = work.scan_round_data(well_formed, gate)
+    localities = _localities(scannable, validation, settings)
     newly_accepted = work.run_gates(
-        _merge(scannable, validation, settings), gate, accepted
+        _merge(scannable, validation, settings, localities),
+        gate,
+        accepted,
+        localities,
     )
     for submission in newly_accepted:
         state.stage_accepted(submission)
@@ -163,6 +173,9 @@ class _Round:
             "seed": settings.seed,
         }
         self.verdicts: dict[str, str] = {}
+        self.locality: dict[str, dict[str, float | None]] = {}
+        # Every failed gate per rejected candidate, when proposers see them.
+        self.failed: dict[str, list[str]] = {}
         self.answered: list[str] = []
         self.records: list[dict[str, Any]] = []
 
@@ -171,11 +184,20 @@ class _Round:
     ) -> dict[str | None, list[Submission]]:
         """Answer rule contents in the ledger; group the rest by content."""
         recorded = self.state.ledger.answers()
+        listed = self.state.ledger.failed_gates()
         fresh: defaultdict[str | None, list[Submission]] = defaultdict(list)
         for submission in submissions:
             if submission.digest in recorded:
-                self.verdicts[submission.name] = recorded[submission.digest]
+                answer = recorded[submission.digest]
+                self.verdicts[submission.name] = answer
                 self.answered.append(submission.name)
+                if self.settings.all_failed_gates and answer not in {
+                    ACCEPTED,
+                    FORMAT,
+                }:
+                    self.failed[submission.name] = listed.get(
+                        str(submission.digest), [answer]
+                    )
             else:
                 fresh[submission.digest].append(submission)
         return fresh
@@ -261,6 +283,7 @@ class _Round:
         groups: list[_Group],
         gate: Corpus,
         accepted: tuple[AcceptedRule, ...],
+        localities: dict[str, dict[str, Any]],
     ) -> list[Submission]:
         """Gate the groups best-first; return the newly accepted representatives."""
         covered = union_lines(
@@ -284,13 +307,22 @@ class _Round:
                 covered=covered,
                 trend=group.trend,
                 settings=self.settings,
+                locality=localities.get(str(group.representative.digest)),
             )
             outcome = verdict(measures)
+            failed = failed_gates(measures)
             if outcome == ACCEPTED:
                 covered = union_lines((covered, group.lines))
                 newly_accepted.append(group.representative)
             for member in group.members:
                 self.verdicts[member.name] = outcome
+                if self.settings.all_failed_gates and failed:
+                    self.failed[member.name] = failed
+                if own := localities.get(str(member.digest)):
+                    self.locality[member.name] = {
+                        "survival": own["survival"],
+                        "extra": own["extra_share"],
+                    }
             self.records.append(
                 {
                     **self.common,
@@ -302,6 +334,11 @@ class _Round:
                     "order": order,
                     "gates": measures,
                     "verdict": outcome,
+                    **(
+                        {"failed_gates": failed}
+                        if self.settings.all_failed_gates
+                        else {}
+                    ),
                 }
             )
         return newly_accepted
@@ -316,11 +353,25 @@ class _Round:
         }
         total = self.state.ledger.evaluated_total() + len(evaluated)
         ordered = {name: self.verdicts[name] for name in sorted(self.verdicts)}
+        # The locality shares go to the round's verdict file, which only
+        # the experimenter reads; the verdicts returned below carry none.
+        shares = (
+            {"locality": {n: self.locality[n] for n in sorted(self.locality)}}
+            if self.settings.locality is not None
+            else {}
+        )
+        listed = (
+            {"failed_gates": {n: self.failed[n] for n in sorted(self.failed)}}
+            if self.settings.all_failed_gates
+            else {}
+        )
         self.records.append(
             {
                 **self.common,
                 "kind": "round",
                 "verdicts": ordered,
+                **shares,
+                **listed,
                 "answered_from_ledger": self.answered,
                 "evaluated_total": total,
                 "accepted_total": accepted_total,
@@ -331,9 +382,15 @@ class _Round:
         self.state.ledger.append(self.records)
         self.state.recover()
         verdict_file = self.state.verdict_file(self.number)
+        # What proposers are told: the first failed gate, or every failed
+        # gate in gate order when the settings say so; never a number.
+        told = {
+            name: ", ".join(self.failed[name]) if name in self.failed else value
+            for name, value in ordered.items()
+        }
         return {
             "round": self.number,
-            "verdicts": ordered,
+            "verdicts": told,
             "verdict_file": str(verdict_file),
             "answered_from_ledger": self.answered,
             "evaluated_this_round": len(evaluated),
@@ -362,26 +419,54 @@ def _taken_ids(
     )
 
 
-type _MergeKey = frozenset[tuple[str, int]] | str
+type _MergeKey = tuple[frozenset[tuple[str, int]], bool | None] | str
+
+
+def _localities(
+    well_formed: list[list[Submission]],
+    validation: Corpus,
+    settings: Settings,
+) -> dict[str, dict[str, Any]]:
+    """The locality gate of every rule content, by digest (none at `file`).
+
+    Locality depends on how a rule behaves on fragments, not on the lines it
+    flags, so each content is measured, before any merging.
+    """
+    if settings.locality is None:
+        return {}
+    return {
+        str(members[0].digest): measure_locality(
+            validation, members[0].rule_file, settings.locality
+        )
+        for members in well_formed
+    }
 
 
 def _merge(
     well_formed: list[list[Submission]],
     validation: Corpus,
     settings: Settings,
+    localities: dict[str, dict[str, Any]],
 ) -> list[_Group]:
-    """Group rule contents by identical validation lines.
+    """Group rule contents by identical validation lines and locality outcome.
 
     Contents that flag no validation line are never merged: nothing ties
-    them together, and their clean hits differ.
+    them together, and their clean hits differ. Contents whose locality
+    outcome differs are not merged either, so each gets its own.
     """
     by_lines: defaultdict[_MergeKey, list[Submission]] = defaultdict(list)
     lines_of: dict[_MergeKey, dict[str, frozenset[int]]] = {}
     for members in well_formed:
         lines = rule_lines(validation, members[0].rule_file)
-        key: _MergeKey = frozenset(
+        flagged = frozenset(
             (cid, line) for cid, found in lines.items() for line in found
-        ) or str(members[0].digest)
+        )
+        own = localities.get(str(members[0].digest))
+        key: _MergeKey = (
+            (flagged, None if own is None else bool(own["pass"]))
+            if flagged
+            else str(members[0].digest)
+        )
         by_lines[key].extend(members)
         lines_of[key] = lines
     groups = []

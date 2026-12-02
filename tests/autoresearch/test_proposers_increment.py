@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import json
 import os
@@ -27,10 +28,13 @@ from typer.testing import Result
 from autoresearch.proposers.cli import app
 from autoresearch.proposers.cli import delete_sandboxes
 from autoresearch.proposers.cli import run_increments
+from autoresearch.proposers.cli import run_record
+from autoresearch.proposers.increment import BRIEFS
 from autoresearch.proposers.increment import BRIEF_CHANGES
 from autoresearch.proposers.increment import EXIT_CAP
 from autoresearch.proposers.increment import EXIT_LIMIT
 from autoresearch.proposers.increment import EXIT_RUNS_FAILED
+from autoresearch.proposers.increment import LEVEL_KEY
 from autoresearch.proposers.increment import CapReachedError
 from autoresearch.proposers.increment import CorruptStateError
 from autoresearch.proposers.increment import Increment
@@ -38,6 +42,7 @@ from autoresearch.proposers.increment import LimitReachedError
 from autoresearch.proposers.increment import RunRecordError
 from autoresearch.proposers.increment import SavedState
 from autoresearch.proposers.increment import WebAccessError
+from autoresearch.proposers.increment import prepare_command
 from autoresearch.proposers.increment import proposer_argv
 from autoresearch.proposers.increment import run_increment
 from autoresearch.proposers.increment import uses_web
@@ -50,11 +55,16 @@ from autoresearch.proposers.remote import extract
 from autoresearch.proposers.sandbox import OpenShell
 from autoresearch.proposers.sandbox import SandboxError
 from autoresearch.proposers.sandbox import host_environment
+from autoresearch.proposers.settings import load_proposer_settings
 from autoresearch.proposers.tokenguard import TokenGuard
 from autoresearch.proposers.tokenguard import TokenLeakError
 from autoresearch.proposers.uploads import UploadRefusedError
 from autoresearch.scorer.ledger import FinalLockError
 from autoresearch.scorer.ledger import Ledger
+from autoresearch.scorer.settings import DEFAULT_CONFIG
+from autoresearch.scorer.settings import PRESETS
+from autoresearch.scorer.settings import load_settings
+from autoresearch.scorer.splits import DEFAULT_SPLIT_FILE
 from autoresearch.scorer.state import ExperimentState
 from autoresearch.scorer.state import StateBusyError
 
@@ -499,8 +509,16 @@ def test_a_changed_run_record_is_refused(world: World) -> None:
         )
 
 
-_OLD_BRIEF = {"image_id": "sha256:fake", "model": "m", "brief_sha256": "old"}
-_NEW_BRIEF = {**_OLD_BRIEF, "brief_sha256": "new"}
+type _Records = tuple[dict[str, str], dict[str, str]]
+
+
+@pytest.fixture(params=["file", "function"])
+def records(request: pytest.FixtureRequest) -> _Records:
+    """Run records before and after a brief change, at levels file and function."""
+    level = {} if request.param == "file" else {LEVEL_KEY: request.param}
+    old = {"image_id": "sha256:fake", "model": "m", **level}
+    old["brief_sha256"] = "old"
+    return old, {**old, "brief_sha256": "new"}
 
 
 def _brief_changes(world: World) -> list[dict[str, object]]:
@@ -518,28 +536,30 @@ def _recorded_brief(world: World) -> object:
 
 def test_a_changed_brief_is_refused_with_a_message_naming_the_option(
     world: World,
+    records: _Records,
 ) -> None:
     """A changed brief is refused without the option; the message names it."""
-    run_increment(world.increment(run_record=_OLD_BRIEF))
+    run_increment(world.increment(run_record=records[0]))
     before = tree_digest(world.root / "state" / "current")
 
     with pytest.raises(RunRecordError, match="--accept-new-brief"):
-        run_increment(world.increment(run_record=_NEW_BRIEF))
+        run_increment(world.increment(run_record=records[1]))
 
     assert tree_digest(world.root / "state" / "current") == before
 
 
 def test_with_the_option_a_changed_brief_continues_the_state_and_is_recorded(
     world: World,
+    records: _Records,
 ) -> None:
     """With the option, a changed brief continues the state and is recorded."""
     world.evaluator.verdicts = {"auto-a": "accepted"}
     world.sandboxes.proposers = {"p1": writes("auto-a", notes="p1 notes")}
-    run_increment(world.increment(run_record=_OLD_BRIEF))
+    run_increment(world.increment(run_record=records[0]))
     world.sandboxes.proposers = {"p1": writes("auto-b")}
 
     result = run_increment(
-        world.increment(run_record=_NEW_BRIEF, accept_new_brief=True)
+        world.increment(run_record=records[1], accept_new_brief=True)
     )
 
     saved = _saved(world)
@@ -561,7 +581,7 @@ def test_with_the_option_a_changed_brief_continues_the_state_and_is_recorded(
 
     # Later increments keep the record, as history; the new brief is the
     # recorded one, so they need no option.
-    run_increment(world.increment(run_record=_NEW_BRIEF))
+    run_increment(world.increment(run_record=records[1]))
 
     assert _brief_changes(world) == [change]
     assert validate_generation(_saved(world)) == []
@@ -572,12 +592,12 @@ def test_with_the_option_a_changed_brief_continues_the_state_and_is_recorded(
     "other", [{"model": "other"}, {"image_id": "sha256:other"}, {"split": "x"}]
 )
 def test_with_the_option_any_other_difference_is_still_refused(
-    world: World, brief: str, other: dict[str, str]
+    world: World, records: _Records, brief: str, other: dict[str, str]
 ) -> None:
     """With the option, any difference besides the brief is still refused."""
-    run_increment(world.increment(run_record=_OLD_BRIEF))
+    run_increment(world.increment(run_record=records[0]))
     before = tree_digest(world.root / "state" / "current")
-    record = {**_OLD_BRIEF, "brief_sha256": brief, **other}
+    record = {**records[0], "brief_sha256": brief, **other}
 
     with pytest.raises(RunRecordError, match=next(iter(other))):
         run_increment(
@@ -589,6 +609,7 @@ def test_with_the_option_any_other_difference_is_still_refused(
 
 def test_a_state_whose_brief_never_changed_is_written_as_without_the_option(
     world: World,
+    records: _Records,
 ) -> None:
     """A state whose brief never changed gets no new file and no new key."""
     for state, accept in (("plain", False), ("option", True)):
@@ -597,7 +618,7 @@ def test_a_state_whose_brief_never_changed_is_written_as_without_the_option(
             run_increment(
                 world.increment(
                     state=world.root / state,
-                    run_record=_OLD_BRIEF,
+                    run_record=records[0],
                     accept_new_brief=accept,
                 )
             )
@@ -616,7 +637,7 @@ def test_a_state_whose_brief_never_changed_is_written_as_without_the_option(
         "run.json",
         "transcripts",
     ]
-    assert json.loads((plain / "run.json").read_text("utf-8")) == _OLD_BRIEF
+    assert json.loads((plain / "run.json").read_text("utf-8")) == records[0]
     assert sorted(json.loads((plain / "progress.json").read_text("utf-8"))) == [
         "accepted_total",
         "evaluated_total",
@@ -673,19 +694,20 @@ def _reaches_the_cap(world: World, options: dict[str, object]) -> None:  # noqa:
 )
 def test_a_failed_increment_with_the_option_keeps_the_old_brief(
     world: World,
+    records: _Records,
     capsys: pytest.CaptureFixture[str],
     spoil: Callable[[World, dict[str, object]], None],
     expected: int,
 ) -> None:
     """A failed increment with the option keeps the old brief; it can be repeated."""
     world.sandboxes.proposers = {"p1": writes("auto-a")}
-    run_increment(world.increment(run_record=_OLD_BRIEF))
+    run_increment(world.increment(run_record=records[0]))
     before = tree_digest(world.root / "state" / "current")
     options: dict[str, object] = {}
     spoil(world, options)
 
     def make() -> Increment:
-        return world.increment(run_record=_NEW_BRIEF, cap=options.get("cap"))
+        return world.increment(run_record=records[1], cap=options.get("cap"))
 
     status = run_increments(make, 1, TOKEN, accept_new_brief=True)
 
@@ -704,16 +726,16 @@ def test_a_failed_increment_with_the_option_keeps_the_old_brief(
 
 
 def test_the_command_accepts_a_new_brief_for_the_first_of_count_increments(
-    world: World, monkeypatch: pytest.MonkeyPatch
+    world: World, records: _Records, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """`--accept-new-brief --count N` changes the brief once; the rest follow it."""
-    run_increment(world.increment(run_record=_OLD_BRIEF))
+    run_increment(world.increment(run_record=records[0]))
     monkeypatch.setattr(
         "autoresearch.proposers.cli.configure_logging", lambda _: None
     )
     monkeypatch.setattr(
         "autoresearch.proposers.cli._increment_factory",
-        lambda *_: lambda: world.increment(run_record=_NEW_BRIEF),
+        lambda *_: lambda: world.increment(run_record=records[1]),
     )
 
     def invoke(*options: str) -> Result:
@@ -731,6 +753,200 @@ def test_the_command_accepts_a_new_brief_for_the_first_of_count_increments(
     assert [summary["increment"] for summary in summaries] == [2, 3, 4]
     assert _recorded_brief(world) == "new"
     assert [c["increment"] for c in _brief_changes(world)] == [2]
+
+
+def _record(settings: Path) -> dict[str, str]:
+    """The run record of an increment with these scorer settings."""
+    return run_record(
+        load_proposer_settings(),
+        load_settings(settings),
+        DEFAULT_SPLIT_FILE,
+        "sha256:fake",
+    )
+
+
+def test_the_run_record_holds_the_level_and_its_brief() -> None:
+    """Each preset records its level and the digest of its own brief."""
+    for level, settings in {"file": DEFAULT_CONFIG, **PRESETS}.items():
+        record = _record(settings)
+
+        assert record.get(LEVEL_KEY, "file") == level
+        assert (
+            record["brief_sha256"]
+            == hashlib.sha256(BRIEFS[level].read_bytes()).hexdigest()
+        )
+
+
+@pytest.mark.parametrize(
+    ("started", "given"),
+    [("file", "function"), ("function", "line"), ("line", "file")],
+)
+def test_an_increment_with_another_levels_settings_is_refused(
+    world: World, started: str, given: str
+) -> None:
+    """A state started at one level refuses the settings of another, by name."""
+    presets = {"file": DEFAULT_CONFIG, **PRESETS}
+    run_increment(world.increment(run_record=_record(presets[started])))
+
+    with pytest.raises(RunRecordError) as refused:
+        run_increment(world.increment(run_record=_record(presets[given])))
+
+    assert f"level {started!r}" in str(refused.value)
+    assert f"level {given!r}" in str(refused.value)
+    assert world.evaluator.calls == 1
+
+
+# The run record 767dc1e wrote for the unrestricted experiment, with the
+# proposers.toml of that commit (image tag 1), config.toml and brief.md.
+_RECORD_767DC1E = {
+    "image": "autoresearch-proposer:1",
+    "image_id": "sha256:fake",
+    "claude_code_version": "2.1.330",
+    "scb_check_commit": "4934434855a9344536940f2f1213de90d4e4b2d8",
+    "model": "claude-opus-5-5",
+    "effort": "high",
+    "proposers_config_sha256": "e0d8afa671763ed703c8d812d1811adef88ec0e9fb945d120f81f7a021a03daf",
+    "scorer_config_sha256": "5e53606d3d1fe469c4c56594a9bf46707442bcea0de83d9735351f94497a223e",
+    "split_sha256": hashlib.sha256(DEFAULT_SPLIT_FILE.read_bytes()).hexdigest(),
+    "brief_sha256": "3bb56d26c6250d0766a7de64da89cb4e919c2cdfd34f28925946897e00ce5ffa",
+    "evaluation_ledger": "evaluation/ledger.jsonl",
+}
+
+
+# The brief.md of 669a234 (#41). The unrestricted state continues with it:
+# a later edit of brief.md needs --accept-new-brief again, and this test and
+# the README's instructions for that state change with it.
+_BRIEF_669A234 = "27c747901a16aafc3fee4b7e2592fd2062c334c6790044319712d0cabfba354c"
+
+
+def test_the_unrestricted_state_continues_with_the_new_brief_accepted_once(
+    world: World, tmp_path: Path
+) -> None:
+    """With 767dc1e's proposers.toml the record is the base branch's.
+
+    It differs from what 767dc1e recorded only in the digest of the brief
+    #41 changed, so the first increment needs --accept-new-brief; then the
+    state holds what the base branch's code writes and continues.
+    """
+    old_proposers = tmp_path / "proposers-v1.toml"
+    old_proposers.write_bytes(
+        subprocess.run(
+            ["git", "show", "767dc1e:autoresearch/proposers.toml"],  # noqa: S607 - git from PATH
+            capture_output=True,
+            check=True,
+            env=host_environment(),
+        ).stdout
+    )
+    record = run_record(
+        load_proposer_settings(old_proposers),
+        load_settings(DEFAULT_CONFIG),
+        DEFAULT_SPLIT_FILE,
+        "sha256:fake",
+    )
+    assert record == {**_RECORD_767DC1E, "brief_sha256": _BRIEF_669A234}
+    state = world.root / "state"
+    run_increment(world.increment(run_record=_RECORD_767DC1E))
+    with pytest.raises(RunRecordError, match="--accept-new-brief"):
+        run_increment(world.increment(run_record=record))
+
+    run_increment(world.increment(run_record=record, accept_new_brief=True))
+    run_increment(world.increment(run_record=record))
+
+    assert world.evaluator.calls == 3
+    saved = json.loads((_saved(world) / "run.json").read_text("utf-8"))
+    assert saved == record
+    assert [
+        (change["increment"], change["old_brief_sha256"])
+        for change in _brief_changes(world)
+    ] == [(2, _RECORD_767DC1E["brief_sha256"])]
+    with pytest.raises(RunRecordError, match="'function'"):
+        run_increment(
+            world.increment(
+                state=state, run_record=_record(PRESETS["function"])
+            )
+        )
+
+
+def _edited(brief: Path, target: Path) -> Path:
+    """A copy of `brief` with one more sentence."""
+    target.write_text(brief.read_text("utf-8") + "One more.\n", "utf-8")
+    return target
+
+
+@pytest.mark.parametrize("level", ["file", "function"])
+def test_a_new_brief_is_judged_by_the_brief_of_the_states_level(
+    world: World,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    level: str,
+) -> None:
+    """Only the brief a level uses is compared, accepted and recorded."""
+    presets = {"file": DEFAULT_CONFIG, **PRESETS}
+    other = "function" if level == "file" else "file"
+    started = _record(presets[level])
+    run_increment(world.increment(run_record=started))
+    # Another level's brief changes: this state's record does not.
+    monkeypatch.setitem(
+        BRIEFS, other, _edited(BRIEFS[other], tmp_path / "other.md")
+    )
+    assert _record(presets[level]) == started
+    own = _edited(BRIEFS[level], tmp_path / "own.md")
+    monkeypatch.setitem(BRIEFS, level, own)
+    changed = _record(presets[level])
+    with pytest.raises(RunRecordError, match="--accept-new-brief"):
+        run_increment(world.increment(run_record=changed))
+
+    run_increment(world.increment(run_record=changed, accept_new_brief=True))
+
+    new = hashlib.sha256(own.read_bytes()).hexdigest()
+    [change] = _brief_changes(world)
+    assert (change["old_brief_sha256"], change["new_brief_sha256"]) == (
+        started["brief_sha256"],
+        new,
+    )
+    assert _recorded_brief(world) == new
+    assert world.evaluator.calls == 2
+
+
+def test_other_thresholds_at_the_same_level_are_refused_without_a_level_message(
+    world: World, tmp_path: Path
+) -> None:
+    """Changed thresholds name the changed digest, not a change of level."""
+    changed = tmp_path / "config.function.toml"
+    changed.write_text(
+        PRESETS["function"]
+        .read_text("utf-8")
+        .replace("min_survival = 0.95", "min_survival = 0.9"),
+        "utf-8",
+    )
+    run_increment(world.increment(run_record=_record(PRESETS["function"])))
+
+    with pytest.raises(RunRecordError) as refused:
+        run_increment(world.increment(run_record=_record(changed)))
+
+    assert "scorer_config_sha256" in str(refused.value)
+    assert "locality level" not in str(refused.value)
+
+
+def test_every_sync_prepares_preflight_with_the_experiments_settings(
+    world: World,
+) -> None:
+    """At a restricted level the settings reach preflight; at file nothing changes."""
+    text = PRESETS["function"].read_text("utf-8")
+    run_increment(world.increment(prepare=prepare_command("function", text)))
+    run_increment(
+        world.increment(
+            state=world.root / "plain",
+            prepare=prepare_command("file", DEFAULT_CONFIG.read_text("utf-8")),
+        )
+    )
+
+    function, plain = (
+        set(world.sandboxes.prepared[:3]),
+        set(world.sandboxes.prepared[3:]),
+    )
+    assert function == {("preflight", "--prepare", "--settings-text", text)}
+    assert plain == {("preflight", "--prepare")}
 
 
 def _irregular(kind: str, folder: Path, outside: Path) -> None:
@@ -1423,3 +1639,40 @@ def test_every_failure_exits_with_its_documented_status(
     assert world.evaluator.calls == 1
     assert "Traceback" not in capsys.readouterr().err
     assert SavedState(world.root / "state").current() is None
+
+
+@pytest.mark.parametrize(
+    ("level", "change", "message"),
+    [
+        ("line", ("max_match_lines = 1", "max_match_lines = 2"), "reword"),
+        (
+            "function",
+            ("all_failed_gates = true", "all_failed_gates = false"),
+            "every failed gate",
+        ),
+    ],
+)
+def test_settings_that_make_the_level_brief_untrue_are_refused(
+    tmp_path: Path, level: str, change: tuple[str, str], message: str
+) -> None:
+    """The brief of a level must describe the settings it is run with."""
+    settings = tmp_path / f"config.{level}.toml"
+    settings.write_text(
+        PRESETS[level].read_text("utf-8").replace(*change), "utf-8"
+    )
+
+    with pytest.raises(ValueError, match=message):
+        _record(settings)
+
+
+def test_level_file_with_every_failed_gate_is_refused(tmp_path: Path) -> None:
+    """brief.md tells proposers the first failed gate only."""
+    settings = tmp_path / "config.toml"
+    settings.write_text(
+        DEFAULT_CONFIG.read_text("utf-8")
+        + "\n[verdicts]\nall_failed_gates = true\n",
+        "utf-8",
+    )
+
+    with pytest.raises(ValueError, match="first failed gate"):
+        _record(settings)

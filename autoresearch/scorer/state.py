@@ -3,7 +3,9 @@
     <state>/
       ledger.jsonl              append-only, never shown to proposers
       rules/<rule id>/          accepted auto rules with their fixtures
-      verdicts/round-NNNN.json  candidate names and verdicts, no numbers
+      verdicts/round-NNNN.json  candidate names and verdicts; at a locality
+                                level other than `file`, also the survival
+                                and extra shares of each evaluated candidate
       final/                    the final report
 
 A round commits by appending its ledger records in one atomic replacement.
@@ -143,10 +145,21 @@ class ExperimentState:
             if record["kind"] == "round":
                 path = self.verdict_file(record["round"])
                 if not path.is_file():
+                    shares = record.get("locality", {})
+                    listed = record.get("failed_gates", {})
                     write_json(
                         path,
                         [
-                            {"candidate": name, "verdict": value}
+                            {
+                                "candidate": name,
+                                "verdict": value,
+                                **shares.get(name, {}),
+                                **(
+                                    {"failed_gates": listed[name]}
+                                    if name in listed
+                                    else {}
+                                ),
+                            }
                             for name, value in record["verdicts"].items()
                         ],
                     )

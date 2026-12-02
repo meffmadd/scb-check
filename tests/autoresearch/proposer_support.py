@@ -3,7 +3,7 @@
 `FakeSandboxes` stands in for OpenShell. A sandbox is two folders, its
 working directory and its /tmp. The host's programs (`remote.py`) run for
 real, with the sandbox paths in their arguments mapped to those folders;
-the preflight preparation does nothing; the proposer run calls a fake
+the preflight preparation is recorded and does nothing; the proposer run calls a fake
 proposer, a function that writes into the working directory (and the /tmp
 folder next to it) and prints transcript lines. Any other command is
 refused, so no test runs a stray command on the host.
@@ -100,6 +100,7 @@ class FakeSandboxes:
     background: dict[str, Callable[[Path], None]] = field(default_factory=dict)
     unstoppable: set[str] = field(default_factory=set)
     stops: list[str] = field(default_factory=list)
+    prepared: list[tuple[str, ...]] = field(default_factory=list)
 
     def _fail(self, step: str) -> None:
         if step in self.failures:
@@ -155,7 +156,8 @@ class FakeSandboxes:
     ) -> int:
         workdir = self.workdir(name)
         sink = on_line or (lambda _: None)
-        if tuple(argv) == PREPARE:
+        if tuple(argv[: len(PREPARE)]) == PREPARE:
+            self.prepared.append(tuple(argv))
             return 0
         if tuple(argv[:3]) == ("sh", "-c", PROPOSER_SCRIPT):
             self._fail("run")

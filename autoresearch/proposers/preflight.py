@@ -8,12 +8,18 @@ Runs inside the sandbox (`preflight outbox/<n>`). It reports:
   rules and accepted auto rules already flag;
 - the rule's rate (flagged code lines over code lines) in `train/mvvault/`
   and in `clean/<project>/`;
-- the flagged share at every checkpoint of both training series.
+- the flagged share at every checkpoint of both training series;
+- at a locality level other than `file`, the `locality` gate's counts on
+  `train/mvvault/` and `clean/<project>/`: matches, matches that survive in
+  their fragment, extra matches the fragments add, and the thresholds.
 
 It prints no Kendall τ and no pass or fail for the hidden gates. It reads
 only the sandbox's own `train/`, `clean/` and `accepted/`: it builds a
 `train` and a `visible` role store from them in its cache (`--prepare`,
 run at every sync), with the scb-check configuration of the real stores.
+The experiment's scorer settings reach it as `--prepare --settings-text`;
+it keeps them in its cache and reports with their level and thresholds.
+Without them it uses the image's `config.toml` (level `file`).
 """
 
 from __future__ import annotations
@@ -26,6 +32,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from autoresearch.proposers import layout as sandbox
+from autoresearch.scorer.locality import measure_locality
 from autoresearch.scorer.rates import line_count
 from autoresearch.scorer.rates import mean_rate
 from autoresearch.scorer.rates import native_lines
@@ -33,6 +40,8 @@ from autoresearch.scorer.rates import rule_lines
 from autoresearch.scorer.rates import union_lines
 from autoresearch.scorer.scoring import RuleSet
 from autoresearch.scorer.scoring import evaluate
+from autoresearch.scorer.settings import DEFAULT_CONFIG
+from autoresearch.scorer.settings import Locality
 from autoresearch.scorer.settings import load_settings
 from autoresearch.scorer.store import Corpus
 from autoresearch.scorer.store import build
@@ -47,6 +56,7 @@ from scb_check.logging import configure_logging
 
 _CHECKPOINT = "checkpoint_"
 _PROBLEM = "mvvault"
+_SETTINGS = "settings.toml"
 
 
 def _paths() -> tuple[Path, Path, Path]:
@@ -56,6 +66,20 @@ def _paths() -> tuple[Path, Path, Path]:
         os.environ.get("PREFLIGHT_CONFIG", "/opt/autoresearch/scb-check.toml")
     )
     return root, cache, config
+
+
+def keep_settings(cache: Path, text: str | None) -> None:
+    """Keep the experiment's scorer settings for later reports, or drop them.
+
+    Invalid settings raise before anything is kept.
+    """
+    target = cache / _SETTINGS
+    if text is None:
+        target.unlink(missing_ok=True)
+        return
+    write_bytes(target.with_suffix(".check.toml"), text.encode("utf-8"))
+    load_settings(target.with_suffix(".check.toml"))
+    target.with_suffix(".check.toml").replace(target)
 
 
 def prepare(root: Path, cache: Path, config: Path) -> tuple[Corpus, Corpus]:
@@ -108,7 +132,8 @@ def _manifest(
 
 def report(folder: Path, root: Path, cache: Path, config: Path) -> str:
     """The preflight report for one candidate folder."""
-    settings = load_settings()
+    kept = cache / _SETTINGS
+    settings = load_settings(kept if kept.is_file() else DEFAULT_CONFIG)
     submission = read_submission(folder)
     accepted = [
         read_submission(item)
@@ -137,11 +162,48 @@ def report(folder: Path, root: Path, cache: Path, config: Path) -> str:
         return "\n".join(lines) + "\n"
     train, visible = prepare(root, cache, config)
     lines.extend(_behaviour(train, visible, submission.rule_file, accepted))
-    lines.append(
-        "The hidden gates (novelty, clean-ratio, support, trend) are judged "
-        "on data you cannot see; nothing here predicts them."
-    )
+    if settings.locality is None:
+        lines.append(
+            "The hidden gates (novelty, clean-ratio, support, trend) are "
+            "judged on data you cannot see; nothing here predicts them."
+        )
+    else:
+        lines.extend(
+            _locality(train, visible, submission.rule_file, settings.locality)
+        )
+        lines.append(
+            "The hidden gates (locality, novelty, clean-ratio, support, "
+            "trend) are judged on data you cannot see; the locality counts "
+            "above are measured the same way, nothing here predicts the "
+            "others."
+        )
     return "\n".join(lines) + "\n"
+
+
+def _locality(
+    train: Corpus, visible: Corpus, rule_file: Path, locality: Locality
+) -> list[str]:
+    lines = [
+        f"locality (level {locality.level}): it needs at least "
+        f"{locality.min_survival:.0%} of matches to survive and at most "
+        f"{locality.max_extra:.0%} extra"
+        + (
+            f"; a match may span at most {locality.max_match_lines} line(s)"
+            if locality.level == "line"
+            else ""
+        )
+    ]
+    for corpus, where in (
+        (train, f"{sandbox.TRAIN}/{_PROBLEM}/"),
+        (visible, f"{sandbox.CLEAN}/{visible.series[0].name}/"),
+    ):
+        found = measure_locality(corpus, rule_file, locality)
+        lines.append(
+            f"  {where}: {found['survived']} of {found['matches']} matches "
+            f"survive ({_share(found['survival'])}), {found['extra']} extra "
+            f"({_share(found['extra_share'])})"
+        )
+    return lines
 
 
 def _behaviour(
@@ -215,10 +277,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Only build the stores of the visible data (run at every sync).",
     )
+    parser.add_argument(
+        "--settings-text",
+        help="With --prepare: the experiment's scorer settings (TOML text).",
+    )
     args = parser.parse_args(argv)
     configure_logging(0)
     root, cache, config = _paths()
+    if args.settings_text is not None and not args.prepare:
+        parser.error("--settings-text goes with --prepare")
     if args.prepare:
+        keep_settings(cache, args.settings_text)
         prepare(root, cache, config)
         return 0
     if args.candidate is None:

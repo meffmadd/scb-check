@@ -1,5 +1,6 @@
 """The candidate format contract, the thresholds file and per-problem rates."""
 
+import tomllib
 from dataclasses import replace
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from scorer_support import code
 from autoresearch.scorer.rates import mean_rate
 from autoresearch.scorer.rates import native_lines
 from autoresearch.scorer.settings import DEFAULT_CONFIG
+from autoresearch.scorer.settings import PRESETS
 from autoresearch.scorer.settings import load_settings
 from autoresearch.scorer.state import ExperimentState
 from autoresearch.scorer.store import build
@@ -237,3 +239,70 @@ def test_an_unsafe_rule_id_is_never_used_as_a_folder(tmp_path: Path) -> None:
         )
 
     assert sorted(p.name for p in tmp_path.iterdir()) == ["c"]
+
+
+def test_the_presets_are_config_toml_plus_a_locality_table() -> None:
+    """Outside `[locality]` the three settings files are equal, byte for byte."""
+    base = DEFAULT_CONFIG.read_text("utf-8")
+
+    assert load_settings(DEFAULT_CONFIG).level == "file"
+    assert "[locality]" not in base
+    for level, path in PRESETS.items():
+        text = path.read_text("utf-8")
+        assert text.startswith(base)
+        assert tomllib.loads(text.removeprefix(base)) == {
+            "verdicts": {"all_failed_gates": True},
+            "locality": {
+                "level": level,
+                "min_survival": 0.95,
+                "max_extra": 0.05,
+                "max_match_lines": 1,
+            },
+        }
+        settings = load_settings(path)
+        assert settings.level == level
+        assert settings.locality is not None
+        assert settings.all_failed_gates is True
+    assert load_settings(DEFAULT_CONFIG).all_failed_gates is False
+
+
+def test_all_failed_gates_must_be_true_or_false(tmp_path: Path) -> None:
+    """The `[verdicts]` switch takes a boolean and nothing else."""
+    text = PRESETS["function"].read_text("utf-8")
+    path = tmp_path / "config.toml"
+    path.write_text(
+        text.replace("all_failed_gates = true", "all_failed_gates = 1")
+    )
+
+    with pytest.raises(
+        ValueError, match="all_failed_gates must be true or false"
+    ):
+        load_settings(path)
+
+
+@pytest.mark.parametrize(
+    ("table", "message"),
+    [
+        ('level = "file"\n', "leave the table out"),
+        ('level = "module"\n', "level must be one of"),
+        ("extra = 1\n", "unknown keys in \\[locality\\]"),
+        ("min_survival = 0\n", "min_survival must lie"),
+        ("max_match_lines = 0\n", "max_match_lines must be at least 1"),
+        ("max_match_lines = 1.5\n", "must be an integer"),
+    ],
+)
+def test_a_malformed_locality_table_is_an_error(
+    tmp_path: Path, table: str, message: str
+) -> None:
+    """Every key of `[locality]` is checked; the table is the file's last."""
+    key = table.split(" ", 1)[0]
+    lines = [
+        line
+        for line in PRESETS["line"].read_text("utf-8").splitlines()
+        if not line.startswith(f"{key} = ")
+    ]
+    path = tmp_path / "config.toml"
+    path.write_text("\n".join([*lines, table]), "utf-8")
+
+    with pytest.raises(ValueError, match=message):
+        load_settings(path)
