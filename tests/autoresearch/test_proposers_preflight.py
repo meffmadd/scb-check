@@ -240,6 +240,20 @@ _PASSAGES = {
 }
 
 
+# Level `function` only, from 2026-12-02: the sentence that told proposers to
+# hold weak candidates back is replaced, because their own screening on one
+# training problem kept rules from the hidden gates.
+_HOLD_BACK = (
+    "Submitting fewer than five strong candidates is better than five weak "
+    "ones."
+)
+_SUBMIT_FREELY = {
+    "function": "You cannot measure the trend yourself, so do not hold back "
+    "a rule only because the code you see has few matches. A rejected rule "
+    "costs nothing, and its verdict tells you something.",
+}
+
+
 # Two sentences #41 added to `brief.md`, approved for level `file` only: the
 # level briefs are the brief without them (the brief of 767dc1e).
 _FILE_LEVEL_ONLY = (
@@ -284,6 +298,9 @@ def test_a_level_brief_is_the_brief_with_its_passages(level: str) -> None:
     ):
         assert expected.count(old) == 1, old
         expected = expected.replace(old, new)
+    if level in _SUBMIT_FREELY:
+        assert expected.count(_HOLD_BACK) == 1
+        expected = expected.replace(_HOLD_BACK, _SUBMIT_FREELY[level])
 
     assert BRIEFS[level].read_text("utf-8") == expected
 
