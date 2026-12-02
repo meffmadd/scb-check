@@ -293,7 +293,7 @@ uv run python -m autoresearch.scorer final --state autoresearch/out/state --i-un
 ```
 
 After a proposer run, pass the proposers' evaluation state instead:
-`--state autoresearch/out/proposers/current/evaluation` (see
+`--state autoresearch/out/proposers-file/current/evaluation` (see
 [The whole experiment, in order](#the-whole-experiment-in-order)).
 
 It refuses to run when the ledger holds a final record, checks its
@@ -523,7 +523,7 @@ and 4 use the subscription token; step 7 revokes it.
    token came back from a sandbox: the increment was discarded; read
    [The token](#the-token) before running again. Exit status 5 means every
    run failed without a candidate (often a bad or expired token): read the
-   transcripts under `autoresearch/out/proposers/attempts/`. Any other
+   transcripts under `autoresearch/out/proposers-file/attempts/`. Any other
    failure exits 2; see [Run increments](#run-increments). Repeat until the budget or
    the cap is used up.
 
@@ -534,7 +534,7 @@ and 4 use the subscription token; step 7 revokes it.
    uv run python -m autoresearch.proposers increment --settings autoresearch/config.line.toml --state autoresearch/out/proposers-line --count 5 --cap 120
    ```
 
-   The unrestricted experiment under `autoresearch/out/proposers` was
+   The unrestricted experiment under `autoresearch/out/proposers-file` was
    started on image `autoresearch-proposer:1` with the `proposers.toml` of
    commit `767dc1e`, and its run record holds both. It continues on them,
    unchanged, with that file's bytes. Its run record also holds the digest
@@ -587,12 +587,12 @@ and 4 use the subscription token; step 7 revokes it.
    (see [The locality gate](#the-locality-gate)).
 
    ```bash
-   uv run python -m autoresearch.scorer final --state autoresearch/out/proposers/current/evaluation --i-understand-this-runs-once
+   uv run python -m autoresearch.scorer final --state autoresearch/out/proposers-file/current/evaluation --i-understand-this-runs-once
    ```
 
-   The result is in `autoresearch/out/proposers/current/evaluation/final/`,
+   The result is in `autoresearch/out/proposers-file/current/evaluation/final/`,
    and the accepted rules to read are in
-   `autoresearch/out/proposers/current/evaluation/rules/`.
+   `autoresearch/out/proposers-file/current/evaluation/rules/`.
 
 7. **Revoke the token.** The proposers could read it inside their sandboxes
    (see [The token](#the-token)), so revoke it when the experiment is over,
@@ -738,7 +738,7 @@ subscription limit, the increment was discarded, and the command can simply
 be run again later; 130 interrupted, nothing saved. Each of them ends a
 `--count` loop. An increment in which only some runs failed is saved.
 
-The default state is `autoresearch/out/proposers`:
+The default state is `autoresearch/out/proposers-file`:
 
 ```
 current -> generations/NNNN    the saved state
@@ -800,7 +800,7 @@ still the recorded one, and the same command can be run again. With
 find the new brief recorded.
 
 The final evaluation, run once by the experimenter, reads the evaluation
-state: `final --state autoresearch/out/proposers/current/evaluation`.
+state: `final --state autoresearch/out/proposers-file/current/evaluation`.
 
 ### Sandboxes
 

@@ -76,7 +76,7 @@ from autoresearch.scorer.state import ExperimentState
 from autoresearch.scorer.store import write_bytes
 from autoresearch.scorer.store import write_json
 
-DEFAULT_STATE = Path("autoresearch/out/proposers")
+DEFAULT_STATE = Path("autoresearch/out/proposers-file")
 BRIEF = Path(__file__).resolve().parent / "brief.md"
 BRIEF_KEY = "brief_sha256"
 BRIEF_CHANGES = "brief_changes.jsonl"
