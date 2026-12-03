@@ -240,18 +240,20 @@ _PASSAGES = {
 }
 
 
-# Level `function` only, from 2026-12-02: the sentence that told proposers to
-# hold weak candidates back is replaced, because their own screening on one
-# training problem kept rules from the hidden gates.
+# Levels `function` (from 2026-12-02) and `line` (from 2026-12-03): the
+# sentence that told proposers to hold weak candidates back is replaced,
+# because their own screening on one training problem kept rules from the
+# hidden gates. The file-level brief keeps it.
 _HOLD_BACK = (
     "Submitting fewer than five strong candidates is better than five weak "
     "ones."
 )
-_SUBMIT_FREELY = {
-    "function": "You cannot measure the trend yourself, so do not hold back "
-    "a rule only because the code you see has few matches. A rejected rule "
-    "costs nothing, and its verdict tells you something.",
-}
+_SUBMIT_FREELY_TEXT = (
+    "You cannot measure the trend yourself, so do not hold back a rule only "
+    "because the code you see has few matches. A rejected rule costs "
+    "nothing, and its verdict tells you something."
+)
+_SUBMIT_FREELY = {"function": _SUBMIT_FREELY_TEXT, "line": _SUBMIT_FREELY_TEXT}
 
 
 # Two sentences #41 added to `brief.md`, approved for level `file` only: the
