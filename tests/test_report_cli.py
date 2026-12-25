@@ -15,6 +15,7 @@ from typer.testing import CliRunner
 from scb_check.cli import main
 from scb_check.logging import get_logger
 from scb_check.models import AstGrepHit
+from scb_check.reporting.plot import read_report_data
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -49,7 +50,22 @@ HEADLINES = [
     "module_call_dependencies.incoming_max",
     "module_call_dependencies.outgoing_mean",
     "module_call_dependencies.outgoing_max",
+    "churn.rework_share",
 ]
+CHURN_FIELDS = (
+    "rework_share",
+    "churned_loc_share",
+    "deleted_loc_share",
+    "files_churned_share",
+    "churned_to_deleted_ratio",
+    "total_loc",
+    "churned_loc",
+    "added_loc",
+    "changed_loc",
+    "deleted_loc",
+    "file_count",
+    "files_churned",
+)
 
 
 def _invoke(paths: tuple[Path, ...], *options: str) -> Result:
@@ -135,8 +151,17 @@ def test_complete_snapshot_and_adjacent_diff_parity(
             assert (
                 payload["comparisons"][index] == json.loads(diff.stdout)["diff"]
             )
+            assert payload["churn"][index] == json.loads(diff.stdout)["churn"]
+    assert payload["churn"][0] is None
     for item in payload["series"]:
         group, _, field = item["metric"].partition(".")
+        if group == "churn":
+            assert item["values"] == [
+                None,
+                *(churn[field] for churn in payload["churn"][1:]),
+            ]
+            assert item["differences"] == [None, None, None]
+            continue
         assert item["values"] == [
             snapshot[group][field] for snapshot in payload["snapshots"]
         ]
@@ -155,7 +180,7 @@ def test_complete_snapshot_and_adjacent_diff_parity(
         for report in payload["snapshots"]
         for group, fields in report.items()
         for field in fields
-    }
+    } | {f"churn.{field}" for field in CHURN_FIELDS}
     assert "syntax.python.node_count" in series
 
 
@@ -698,7 +723,8 @@ def test_reuse_analyses_only_directories_missing_from_previous_report(
         roots, "--reuse", "previous.html", "--output", "reused.html"
     )
     assert result.exit_code == 0, result.output
-    assert analysed == [roots[2]]
+    # The reused second snapshot is analysed only for the new second-third churn pair.
+    assert sorted(analysed) == [roots[1], roots[2]]
     assert _document(Path("reused.html")) == _document(Path("fresh.html"))
 
 
@@ -761,7 +787,8 @@ def test_reuse_can_overwrite_the_report_it_reads(
     analysed.clear()
     result = _invoke(roots, "--reuse", "report.html")
     assert result.exit_code == 0, result.output
-    assert analysed == [roots[2]]
+    # The reused second snapshot is analysed only for the new second-third churn pair.
+    assert sorted(analysed) == [roots[1], roots[2]]
     after = _payload(Path("report.html"))
     assert after["paths"] == [str(path) for path in roots]
     assert after["snapshots"][:2] == before
@@ -998,3 +1025,193 @@ def test_invalid_jobs_is_a_usage_error(roots: tuple[Path, ...], jobs: str) -> No
     assert result.exit_code == 2
     assert "--jobs" in result.stderr
     assert not Path("report.html").exists()
+
+
+# Churn of each tree against the previous one, counted by hand from the files.
+_CHURN_TREES = {
+    "one": {"a.py": "x = 1\ny = 2\n", "b.py": "z = 1\n"},
+    # a.py: y changed and w added; b.py removed (1 deleted); c.py added (1 added).
+    # So 2 added, 1 changed, 1 deleted: 3 churned, and a rework share of 2 / 4.
+    "two": {"a.py": "x = 1\ny = 3\nw = 4\n", "c.py": "q = 1\n"},
+    # a.py loses two lines; c.py is unchanged.
+    "three": {"a.py": "x = 1\n", "c.py": "# only a comment changed\nq = 1\n"},
+}
+_CHURN_ONE_TWO = {
+    "rework_share": 0.5,
+    "churned_loc_share": 0.75,
+    "deleted_loc_share": 0.25,
+    "files_churned_share": 1.0,
+    "churned_to_deleted_ratio": 3.0,
+    "total_loc": 4,
+    "churned_loc": 3,
+    "added_loc": 2,
+    "changed_loc": 1,
+    "deleted_loc": 1,
+    "file_count": 2,
+    "files_churned": 2,
+}
+_CHURN_TWO_THREE = {
+    "rework_share": 1.0,
+    "churned_loc_share": 0.0,
+    "deleted_loc_share": 1.0,
+    "files_churned_share": 0.5,
+    "churned_to_deleted_ratio": 0.0,
+    "total_loc": 2,
+    "churned_loc": 0,
+    "added_loc": 0,
+    "changed_loc": 0,
+    "deleted_loc": 2,
+    "file_count": 2,
+    "files_churned": 1,
+}
+
+
+@pytest.fixture
+def churn_roots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, Path, Path]:
+    """Three trees whose adjacent churn is known independently of the tool."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("scb_check.pipeline.run_sg", lambda _files, _rules_path: ())
+    roots = []
+    for name, files in _CHURN_TREES.items():
+        root = (tmp_path / name).resolve()
+        root.mkdir()
+        for file, text in files.items():
+            (root / file).write_text(text, encoding="utf-8")
+        roots.append(root)
+    one, two, three = roots
+    return one, two, three
+
+
+def _churn_by_pair(output: Path) -> dict[tuple[Path, Path], dict[str, Any]]:
+    _, _, churn = read_report_data(output.read_text("utf-8"))
+    return {pair: dict(result) for pair, result in churn}
+
+
+def test_report_churn_known_values_and_diff_parity(
+    churn_roots: tuple[Path, Path, Path],
+) -> None:
+    """Each step's churn against the previous step equals `diff`'s churn block."""
+    one, two, three = churn_roots
+    result = _invoke(churn_roots, "--full")
+    assert result.exit_code == 0, result.output
+
+    assert _churn_by_pair(Path("report.html")) == {
+        (one, two): _CHURN_ONE_TWO,
+        (two, three): _CHURN_TWO_THREE,
+    }
+    payload = _payload(Path("report.html"))
+    assert payload["churn"] == [None, _CHURN_ONE_TWO, _CHURN_TWO_THREE]
+    for before, after in ((one, two), (two, three)):
+        diff = CliRunner().invoke(
+            main, ["diff", str(before), str(after), "--output-format", "json"]
+        )
+        assert diff.exit_code == 0, diff.output
+        assert _churn_by_pair(Path("report.html"))[before, after] == json.loads(
+            diff.stdout
+        )["churn"]
+    series = {item["metric"]: item for item in payload["series"]}
+    assert series["churn.deleted_loc"]["values"] == [None, 1, 2]
+    assert series["churn.deleted_loc"]["differences"] == [None, None, None]
+
+
+def test_repeated_directory_has_zero_churn(
+    churn_roots: tuple[Path, Path, Path],
+) -> None:
+    """A tree repeated at adjacent steps has churned and deleted nothing."""
+    _, two, _ = churn_roots
+    assert _invoke((two, two)).exit_code == 0
+    assert _payload(Path("report.html"))["churn"] == [
+        None,
+        {
+            "rework_share": None,
+            "churned_loc_share": 0.0,
+            "deleted_loc_share": 0.0,
+            "files_churned_share": 0.0,
+            "churned_to_deleted_ratio": None,
+            "total_loc": 4,
+            "churned_loc": 0,
+            "added_loc": 0,
+            "changed_loc": 0,
+            "deleted_loc": 0,
+            "file_count": 2,
+            "files_churned": 0,
+        },
+    ]
+
+
+@pytest.mark.usefixtures("churn_roots")
+def test_manifest_gap_interrupts_churn_on_both_sides(tmp_path: Path) -> None:
+    """Churn never bridges a missing snapshot to an earlier available one."""
+    manifest = tmp_path / "comparison.toml"
+    manifest.write_text(
+        'steps = ["1", "2", "3", "4"]\n'
+        '[series.gap]\n"1" = "one"\n"2" = "two"\n"4" = "three"\n'
+        '[series.full]\n"2" = "one"\n"3" = "two"\n"4" = "three"\n',
+        encoding="utf-8",
+    )
+    result = _invoke((), "--manifest", str(manifest))
+    assert result.exit_code == 0, result.output
+    gap, full = _document(Path("report.html"))["runs"]
+
+    assert gap["churn"] == [None, _CHURN_ONE_TWO, None, None]
+    assert full["churn"] == [None, None, _CHURN_ONE_TWO, _CHURN_TWO_THREE]
+    share = next(
+        item for item in gap["series"] if item["metric"] == "churn.rework_share"
+    )
+    assert share["values"] == [None, 0.5, None, None]
+
+
+def test_reuse_of_identical_run_takes_churn_without_analysis(
+    churn_roots: tuple[Path, Path, Path], analysed: list[Path]
+) -> None:
+    """Every adjacent pair is in the previous report, so nothing is analysed."""
+    assert _invoke(churn_roots).exit_code == 0
+    analysed.clear()
+    result = _invoke(churn_roots, "--reuse", "report.html", "--output", "again.html")
+    assert result.exit_code == 0, result.output
+    assert analysed == []
+    assert _churn_by_pair(Path("again.html")) == _churn_by_pair(Path("report.html"))
+    assert _payload(Path("again.html"))["churn"] == [
+        None,
+        _CHURN_ONE_TWO,
+        _CHURN_TWO_THREE,
+    ]
+
+
+def test_reuse_with_new_adjacent_pairs_still_measures_churn(
+    churn_roots: tuple[Path, Path, Path], analysed: list[Path]
+) -> None:
+    """Pairs missing from the previous report are measured from the trees."""
+    one, _, three = churn_roots
+    assert _invoke((one, three), "--output", "previous.html").exit_code == 0
+    analysed.clear()
+    result = _invoke(churn_roots, "--reuse", "previous.html")
+    assert result.exit_code == 0, result.output
+    assert _payload(Path("report.html"))["churn"] == [
+        None,
+        _CHURN_ONE_TWO,
+        _CHURN_TWO_THREE,
+    ]
+    # Two is analysed for its snapshot; one and three only for churn, once each.
+    assert sorted(analysed) == sorted(churn_roots)
+
+
+def test_reuse_of_report_without_churn_measures_every_pair(
+    churn_roots: tuple[Path, Path, Path], analysed: list[Path]
+) -> None:
+    """A report written before churn was embedded still yields correct churn."""
+    assert _invoke(churn_roots, "--output", "fresh.html").exit_code == 0
+    assert _invoke(churn_roots, "--output", "previous.html").exit_code == 0
+
+    def drop_churn(document: dict[str, Any]) -> None:
+        for run in document["runs"]:
+            del run["churn"]
+
+    _edit_document(Path("previous.html"), drop_churn)
+    analysed.clear()
+    result = _invoke(churn_roots, "--reuse", "previous.html")
+    assert result.exit_code == 0, result.output
+    assert sorted(analysed) == sorted(churn_roots)
+    assert _document(Path("report.html")) == _document(Path("fresh.html"))

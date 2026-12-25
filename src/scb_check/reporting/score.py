@@ -107,11 +107,16 @@ def validate_report(report: Report) -> None:
                 f"missing required fields in {group!r}: {sorted(missing)!r}"
             )
         for field, value in result.items():
-            if value is not None and (
-                isinstance(value, bool)
-                or not isinstance(value, (int, float))
-                or (isinstance(value, float) and not isfinite(value))
-            ):
-                raise ValueError(
-                    f"{group}.{field} must be a finite number or None, got {value!r}"
-                )
+            validate_report_value(f"{group}.{field}", value)
+
+
+def validate_report_value(name: str, value: object) -> ReportValue:
+    """Return `value` if it is `None` or a finite non-`bool` `int`/`float`."""
+    if value is None or (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        # Integers are always finite; `isfinite` would overflow on huge ones.
+        and (isinstance(value, int) or isfinite(value))
+    ):
+        return value
+    raise ValueError(f"{name} must be a finite number or None, got {value!r}")

@@ -13,7 +13,7 @@
 ## Reference
 
 - [CLI](cli.md): commands, source discovery, report manifests, defaults, and exit codes.
-- [JSON reports](report-fields.md): metric groups, fields, units, aggregation, and signed differences.
+- [JSON reports](report-fields.md): metric groups, fields, units, aggregation, signed differences, and churn.
 - [Configuration and source directives](configuration.md): settings discovery, exclusions, rule budgets, and suppressions.
 - [Metric index](metrics.md): links to implementation docstrings for definitions, counting policies, and sources.
 

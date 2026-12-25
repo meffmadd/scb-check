@@ -5,13 +5,16 @@ from typing import Any
 
 import pytest
 
+from scb_check.metrics.churn import Churn
 from scb_check.models import AlignedTrend
 from scb_check.models import AnalysisResult
+from scb_check.models import FileChurn
 from scb_check.models import Flags
 from scb_check.models import ReportProvenance
 from scb_check.models import SnapshotSeries
 from scb_check.reporting.plot import read_report_data
 from scb_check.reporting.plot import render_trend_html
+from scb_check.reporting.score import REPORT_HEADLINES
 from scb_check.reporting.score import compute_report
 from scb_check.reporting.score import serialize_report
 from scb_check.reporting.trend import build_aligned_trend
@@ -155,8 +158,9 @@ def test_metric_groups_are_native_collapsed_disclosures_in_report_order(
     page = ReportPage(render_trend_html(trend, full=full))
     plotted = [series["metric"] for series in page.payload["runs"][0]["series"]]
 
-    assert tuple(page.groups) == tuple(
-        group for group in report if full or group != "syntax"
+    assert tuple(page.groups) == (
+        *(group for group in report if full or group != "syntax"),
+        "churn",
     )
     assert all("open" not in attrs for attrs in page.groups.values())
     assert [
@@ -389,11 +393,12 @@ def test_embedded_provenance_and_snapshots_read_back_by_path() -> None:
         disable_sg=False,
         config_sha256="ab" * 32,
     )
-    read_provenance, snapshots = read_report_data(
+    read_provenance, snapshots, churn = read_report_data(
         render_trend_html(trend, provenance=provenance)
     )
     assert read_provenance == provenance
     assert dict(snapshots) == reports
+    assert churn == ()
 
 
 def test_reports_without_provenance_or_data_are_not_readable() -> None:
@@ -404,3 +409,135 @@ def test_reports_without_provenance_or_data_are_not_readable() -> None:
         read_report_data(html)
     with pytest.raises(ValueError, match="no embedded report data"):
         read_report_data("<html></html>")
+
+
+def _churn(churned: int, deleted: int = 0) -> dict[str, Any]:
+    changes = (FileChurn(Path("m.py"), 10, 4, churned, deleted),)
+    return dict(Churn().compute(changes))
+
+
+_PROVENANCE = ReportProvenance(
+    scb_check_version="1.2.3", include_all=False, disable_sg=True, config_sha256="cd" * 32
+)
+
+
+def _churn_trend() -> AlignedTrend:
+    """Two series over four steps; one has a gap, so only some pairs carry churn."""
+    report = compute_report(AnalysisResult(Flags(), {}, ProjectIR()))
+    measured = {
+        (Path("/a1"), Path("/a2")): _churn(1),
+        (Path("/a2"), Path("/a3")): _churn(2, 1),
+        (Path("/a3"), Path("/a4")): _churn(3, 2),
+        (Path("/b1"), Path("/b2")): _churn(4),
+    }
+    return build_aligned_trend(
+        ("1", "2", "3", "4"),
+        (
+            SnapshotSeries("a", (Path("/a1"), Path("/a2"), Path("/a3"), Path("/a4"))),
+            SnapshotSeries("b", (Path("/b1"), Path("/b2"), None, Path("/b4"))),
+        ),
+        lambda _path: report,
+        lambda *pair: measured[pair],
+    )
+
+
+@pytest.mark.parametrize("full", [False, True])
+def test_churn_is_plotted_after_snapshot_metrics(*, full: bool) -> None:
+    """Headline churn fields follow snapshot headlines; `--full` adds every churn field."""
+    trend = _churn_trend()
+    page = ReportPage(render_trend_html(trend, full=full))
+    plotted = [series["metric"] for series in page.payload["runs"][0]["series"]]
+    churn_fields = Churn.units if full else Churn.headline_fields
+    churn_metrics = [f"churn.{field}" for field in churn_fields]
+
+    assert plotted[-len(churn_metrics) :] == churn_metrics
+    assert not any(metric.startswith("churn.") for metric in plotted[: -len(churn_metrics)])
+    if not full:
+        assert plotted[: -len(churn_metrics)] == [
+            f"{group}.{field}" for group, fields in REPORT_HEADLINES.items() for field in fields
+        ]
+    assert tuple(page.groups)[-1] == "churn"
+    assert len(page.group_plots["churn"]) == len(churn_metrics)
+    churned = next(
+        series
+        for series in page.payload["runs"][0]["series"]
+        if series["metric"] == "churn.rework_share"
+    )
+    assert churned["values"] == [None, 1 / 5, 3 / 7, 5 / 9]
+    assert churned["differences"] == [None] * 4
+    assert churned["tau"] == pytest.approx(1)
+    assert page.payload["summaries"]["churn.rework_share"]["contributors"] == 1
+
+
+def test_payload_embeds_churn_per_run_and_churn_units() -> None:
+    """Every run carries churn aligned with its steps; gaps are `null`."""
+    page = ReportPage(render_trend_html(_churn_trend()))
+    first, second = page.payload["runs"]
+
+    assert page.payload["units"]["churn"] == dict(Churn.units)
+    assert first["churn"] == [None, _churn(1), _churn(2, 1), _churn(3, 2)]
+    assert second["churn"] == [None, _churn(4), None, None]
+    assert all("churn" not in snapshot for snapshot in first["snapshots"])
+
+
+def test_embedded_churn_reads_back_by_adjacent_path_pair() -> None:
+    """Each non-null churn value returns with the pair of paths it relates."""
+    _, _, churn = read_report_data(render_trend_html(_churn_trend(), provenance=_PROVENANCE))
+
+    assert dict(churn) == {
+        (Path("/a1"), Path("/a2")): _churn(1),
+        (Path("/a2"), Path("/a3")): _churn(2, 1),
+        (Path("/a3"), Path("/a4")): _churn(3, 2),
+        (Path("/b1"), Path("/b2")): _churn(4),
+    }
+    assert len(churn) == 4
+
+
+def _rewrite_payload(html: str, change: Any) -> str:  # noqa: ANN401 - test callback
+    start = html.index('<script id="report-data" type="application/json">')
+    start = html.index(">", start) + 1
+    end = html.index("</script>", start)
+    payload = json.loads(html[start:end])
+    change(payload)
+    return html[:start] + json.dumps(payload) + html[end:]
+
+
+def test_runs_without_churn_data_contribute_no_churn() -> None:
+    """Reports written before churn was embedded still yield their snapshots."""
+    html = render_trend_html(_churn_trend(), provenance=_PROVENANCE)
+
+    def drop(payload: dict[str, Any]) -> None:
+        for run in payload["runs"]:
+            del run["churn"]
+
+    _, snapshots, churn = read_report_data(_rewrite_payload(html, drop))
+    assert churn == ()
+    assert len(snapshots) == 7
+
+
+def _set_churn(index: int, value: Any) -> Any:  # noqa: ANN401 - decoded JSON
+    def change(payload: dict[str, Any]) -> None:
+        payload["runs"][1]["churn"][index] = value
+
+    return change
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        _set_churn(1, [1, 2]),
+        _set_churn(1, {**_churn(4), "churned_loc": True}),
+        _set_churn(1, {**_churn(4), "extra": 1}),
+        _set_churn(1, {key: value for key, value in _churn(4).items() if key != "total_loc"}),
+        _set_churn(1, {**_churn(4), "churned_loc": "4"}),
+        _set_churn(0, _churn(4)),
+        _set_churn(2, _churn(4)),
+        lambda payload: payload["runs"][0].update(churn=[None]),
+        lambda payload: payload["runs"][0].update(churn={}),
+    ],
+)
+def test_malformed_embedded_churn_is_rejected(change: Any) -> None:  # noqa: ANN401 - test callback
+    """Damaged churn data raises `ValueError`, never `TypeError`."""
+    html = render_trend_html(_churn_trend(), provenance=_PROVENANCE)
+    with pytest.raises(ValueError, match="malformed"):
+        read_report_data(_rewrite_payload(html, change))

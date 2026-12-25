@@ -28,7 +28,7 @@ For machine-readable results:
 uv run scb-check diff snapshots/step-1 snapshots/step-2 --output-format json > comparison.json
 ```
 
-The result includes both full reports and signed later-minus-earlier differences. See the [JSON reference](report-fields.md#diff-json-fields) for fields and units.
+The result includes both full reports, signed later-minus-earlier differences, and a `churn` object measuring added, changed, and deleted SLOC, how much of that reworked existing code, and changed files. Churn pairs files by their path inside each directory, so a file moved or renamed between checkpoints counts as removed and added. See the [JSON reference](report-fields.md#diff-json-fields) for fields and units.
 
 ## Plot a sequence
 
@@ -38,9 +38,9 @@ List source directories in the order you want them plotted:
 uv run scb-check report snapshots/step-1 snapshots/step-2 snapshots/step-3 --output changes.html
 ```
 
-Open `changes.html` in a browser with JavaScript enabled. The report works offline. Expand a metric group to see its headline values across checkpoints and each plot's [trend summary](cli.md#trend-summaries). Its horizontal axis follows your supplied order, not elapsed time.
+Open `changes.html` in a browser with JavaScript enabled. The report works offline. Expand a metric group to see its headline values across checkpoints and each plot's [trend summary](cli.md#trend-summaries). Its horizontal axis follows your supplied order, not elapsed time. The `churn` group, after the metric groups, shows how much of each checkpoint's change rewrote or removed existing code rather than adding new code, measured as `diff` measures it; the first checkpoint has no churn.
 
-Headlines are the verbosity score and its ast-grep-only share, the erosion scores, and the structural means and maxima. To also plot supporting measurements such as populations, totals, and syntax counts, add `--full`:
+Headlines are the verbosity score and its ast-grep-only share, the erosion scores, the structural means and maxima, and the churn rework share. To also plot supporting measurements such as populations, totals, syntax counts, and the relative churn measures and line counts, add `--full`:
 
 ```bash
 uv run scb-check report snapshots/step-1 snapshots/step-2 snapshots/step-3 --full --output changes.html
@@ -69,7 +69,7 @@ Then generate the report:
 uv run scb-check report --manifest comparison.toml --output comparison.html
 ```
 
-Use the same step identifiers for corresponding checkpoints. Omit a step if that snapshot is missing; do not substitute an empty directory. A missing step is a gap in that series' line and is left out of its trend coefficient.
+Use the same step identifiers for corresponding checkpoints. Omit a step if that snapshot is missing; do not substitute an empty directory. A missing step is a gap in that series' line and is left out of its trend coefficient. Churn is measured only between adjacent declared steps, so the step after a missing one also has no churn.
 
 Paths in the manifest resolve relative to the manifest file. See the [manifest reference](cli.md#manifest) for validation rules.
 

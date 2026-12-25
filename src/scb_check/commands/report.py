@@ -7,6 +7,7 @@ from concurrent.futures import ProcessPoolExecutor
 from dataclasses import fields
 from functools import partial
 from importlib import metadata
+from itertools import pairwise
 from multiprocessing import get_context
 from os import cpu_count
 from pathlib import Path
@@ -15,21 +16,29 @@ from typing import Annotated
 
 import typer
 
+from scb_check.analysis.tree_diff import pair_sloc_texts
+from scb_check.analysis.tree_diff import sloc_texts
 from scb_check.commands.validation import ensure_files_parsed
 from scb_check.config import Config
 from scb_check.config import config_sha256
 from scb_check.config import load_config
 from scb_check.logging import configure_logging
 from scb_check.logging import get_logger
+from scb_check.models import MetricResult
 from scb_check.models import Report
 from scb_check.models import ReportProvenance
+from scb_check.models import SlocTexts
 from scb_check.models import SnapshotSeries
 from scb_check.pipeline import analyze
+from scb_check.reporting.comparison import compute_churn
 from scb_check.reporting.plot import read_report_data
 from scb_check.reporting.plot import render_trend_html
 from scb_check.reporting.score import compute_report
 from scb_check.reporting.score import serialize_report
 from scb_check.reporting.trend import build_aligned_trend
+
+# One analysed snapshot: its plain report and its SLOC line texts for churn.
+type _Analysed = tuple[Report, SlocTexts]
 
 
 def report(  # noqa: PLR0913
@@ -110,7 +119,7 @@ def report(  # noqa: PLR0913
         ),
     ] = 0,
 ) -> None:
-    """Plot headline snapshot values with trend summaries in offline HTML."""
+    """Plot headline snapshot values and adjacent churn with trend summaries in offline HTML."""
     configure_logging(verbosity)
     try:
         steps, sources = _load_inputs(tuple(paths or ()), manifest)
@@ -122,9 +131,23 @@ def report(  # noqa: PLR0913
             disable_sg=disable_sg,
             config_sha256=config_sha256(config),
         )
-        reused = {} if reuse is None else _reusable_snapshots(reuse, provenance)
-        _log_reuse(sources, reused)
-        pending = tuple(path for path in _unique_paths(sources) if path not in reused)
+        reused, reused_churn = (
+            ({}, {}) if reuse is None else _reusable_data(reuse, provenance)
+        )
+        _log_reuse(sources, reused, reused_churn)
+        # Churn needs both trees' SLOC line texts, so a reused snapshot is still
+        # analysed when a churn pair it belongs to was not reused.
+        unpaired = {
+            path
+            for pair in _adjacent_pairs(sources)
+            if pair not in reused_churn
+            for path in pair
+        }
+        pending = tuple(
+            path
+            for path in _unique_paths(sources)
+            if path not in reused or path in unpaired
+        )
         workers = min((cpu_count() or 1) if jobs == 0 else jobs, len(pending))
         # A partial of a module-level function pickles into spawned workers.
         analyse = partial(
@@ -133,16 +156,31 @@ def report(  # noqa: PLR0913
             include_all=include_all,
             disable_sg=disable_sg,
         )
-        known = reused
+        # Only each analysed tree's report and churn projection outlive its analysis.
+        analysed: dict[Path, _Analysed] = {}
         if workers > 1:
-            known = reused | _analyse_in_parallel(
+            analysed = _analyse_in_parallel(
                 pending, analyse, workers=workers, verbosity=verbosity
             )
 
-        def load_snapshot(path: Path) -> Report:
-            return known[path] if path in known else analyse(path)
+        def analysed_snapshot(path: Path) -> _Analysed:
+            if path not in analysed:
+                analysed[path] = analyse(path)
+            return analysed[path]
 
-        trend = build_aligned_trend(steps, sources, load_snapshot)
+        def load_snapshot(path: Path) -> Report:
+            return reused[path] if path in reused else analysed_snapshot(path)[0]
+
+        def load_churn(before: Path, after: Path) -> MetricResult:
+            if (before, after) in reused_churn:
+                return reused_churn[before, after]
+            return compute_churn(
+                pair_sloc_texts(
+                    analysed_snapshot(before)[1], analysed_snapshot(after)[1]
+                )
+            )
+
+        trend = build_aligned_trend(steps, sources, load_snapshot, load_churn)
         html = render_trend_html(trend, full=full, provenance=provenance)
         _write_html(output, html)
     except (OSError, ValueError) as exc:
@@ -153,20 +191,23 @@ def report(  # noqa: PLR0913
 
 def _analyse_snapshot(
     path: Path, *, config: Config, include_all: bool, disable_sg: bool
-) -> Report:
-    """Analyse one snapshot into a plain report; no IR or native trees cross processes."""
+) -> _Analysed:
+    """Analyse one snapshot into a plain report and its SLOC line texts for churn.
+
+    No IR or native trees cross processes; both results pickle as plain data.
+    """
     result = analyze(path, config, include_all=include_all, disable_sg=disable_sg)
     ensure_files_parsed(result, path)
-    return serialize_report(compute_report(result))
+    return serialize_report(compute_report(result)), dict(sloc_texts(result, path))
 
 
 def _analyse_in_parallel(
     paths: tuple[Path, ...],
-    analyse: Callable[[Path], Report],
+    analyse: Callable[[Path], _Analysed],
     *,
     workers: int,
     verbosity: int,
-) -> dict[Path, Report]:
+) -> dict[Path, _Analysed]:
     """Analyse `paths` in spawned workers; raise the earliest failure in input order."""
     get_logger(__name__).info(
         "analysing %d snapshot directories in %d processes", len(paths), workers
@@ -192,6 +233,18 @@ def _analyse_in_parallel(
         finally:
             # No-op after success; after a failure, skip snapshots not yet started.
             pool.shutdown(cancel_futures=True)
+
+
+def _adjacent_pairs(
+    sources: tuple[SnapshotSeries, ...],
+) -> set[tuple[Path, Path]]:
+    """Return every (earlier, later) pair of directories at neighboring steps."""
+    return {
+        (before, after)
+        for source in sources
+        for before, after in pairwise(source.paths)
+        if before is not None and after is not None
+    }
 
 
 def _unique_paths(sources: tuple[SnapshotSeries, ...]) -> tuple[Path, ...]:
@@ -279,12 +332,12 @@ def _manifest_series(
     return SnapshotSeries(name, tuple(paths.get(step) for step in steps))
 
 
-def _reusable_snapshots(
+def _reusable_data(
     previous: Path, provenance: ReportProvenance
-) -> dict[Path, Report]:
+) -> tuple[dict[Path, Report], dict[tuple[Path, Path], MetricResult]]:
     """Read a previous report, refusing any whose snapshots were made differently."""
     try:
-        recorded, snapshots = read_report_data(previous.read_text("utf-8"))
+        recorded, snapshots, churn = read_report_data(previous.read_text("utf-8"))
     except (OSError, ValueError) as exc:
         raise ValueError(f"cannot reuse {previous}: {exc}") from exc
     if differences := [
@@ -297,18 +350,23 @@ def _reusable_snapshots(
             f"cannot reuse {previous}: its snapshots were produced differently: "
             + "; ".join(differences)
         )
-    return dict(snapshots)
+    return dict(snapshots), dict(churn)
 
 
 def _log_reuse(
-    sources: tuple[SnapshotSeries, ...], reused: dict[Path, Report]
+    sources: tuple[SnapshotSeries, ...],
+    reused: dict[Path, Report],
+    reused_churn: dict[tuple[Path, Path], MetricResult],
 ) -> None:
     paths = {path for source in sources for path in source.paths if path is not None}
-    if reused:
+    pairs = _adjacent_pairs(sources)
+    if reused or reused_churn:
         get_logger(__name__).info(
-            "reusing %d of %d snapshot directories",
+            "reusing %d of %d snapshot directories and %d of %d churn pairs",
             len(paths & reused.keys()),
             len(paths),
+            len(pairs & reused_churn.keys()),
+            len(pairs),
         )
 
 
