@@ -58,6 +58,18 @@ Look in the `diff` object:
 
 The `before` and `after` objects contain the measurements you just inspected. `erosion.total_mass` increases even though `erosion.score` does not.
 
+Now look in the `churn` object:
+
+| Field | Expected value |
+| --- | --- |
+| `added_loc` | `5` |
+| `changed_loc` | `1` |
+| `deleted_loc` | `0` |
+| `churned_loc` | `6` |
+| `churned_to_deleted_ratio` | `null` |
+
+The one-line function body was replaced by six lines: one existing line changed and five were added. That is six churned lines, although `verbosity.total_loc` grew by only five. One of the six touched lines rewrote existing code, so `rework_share` is one sixth. No line was deleted, so the ratio of churned to deleted lines is undefined.
+
 ## Plot the same comparison
 
 Create an HTML report:
@@ -70,5 +82,7 @@ printf 'Open this file in your browser: %s/changes.html\n' "$output"
 By default, a report plots only each metric's headline fields, such as `erosion.score`. `--full` also plots supporting measurements such as `verbosity.total_loc`.
 
 Open the printed file path in a browser with JavaScript enabled. Expand `verbosity` and find `total_loc`: its values are `2` and `7`, and its heading shows `τ: 1.00` for the increase. `erosion.score` is a headline field, so its trend is shown in the `erosion` group heading without expanding it: both values are zero, so it reads `τ: N/A`.
+
+The last group, `churn`, plots the `churn` object you inspected earlier: the second step, `after`, shows the same values, and the first step, `before`, has none because no step precedes it.
 
 You've measured two source trees, inspected their differences, and plotted the same results. To use your own checkpoints, continue with [Compare code across checkpoints](comparing-snapshots.md). For what these changes do—and don't—say about quality, see [Interpreting trajectories](metrics.md#interpreting-trajectories).

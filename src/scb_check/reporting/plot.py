@@ -7,6 +7,7 @@ from dataclasses import asdict
 from dataclasses import dataclass
 from dataclasses import replace
 from importlib import resources
+from itertools import pairwise
 from pathlib import Path
 from statistics import median
 from typing import Any, cast
@@ -17,11 +18,14 @@ from jinja2 import StrictUndefined
 from markupsafe import Markup
 from scipy.stats import kendalltau
 
+from scb_check.metrics.churn import Churn
 from scb_check.models import AlignedTrend
+from scb_check.models import MetricResult
 from scb_check.models import Report
 from scb_check.models import ReportProvenance
 from scb_check.models import Trend
 from scb_check.models import TrendSeries
+from scb_check.reporting.comparison import validate_churn
 from scb_check.reporting.score import REPORT_HEADLINES
 from scb_check.reporting.score import REPORT_UNITS
 from scb_check.reporting.score import serialize_report
@@ -76,8 +80,9 @@ def render_trend_html(
 ) -> str:
     """Produce self-contained HTML; user data is escaped in markup and JSON.
 
-    By default only metric-declared headline fields are plotted; `full` plots
-    every field. Embedded snapshots and comparisons stay complete either way.
+    By default only metric-declared headline fields are plotted, churn's
+    after the snapshot metrics'; `full` plots every field. Embedded
+    snapshots, comparisons and churn stay complete either way.
     `provenance` is embedded as-is (`null` when omitted) for `read_report_data`.
     """
     environment = Environment(
@@ -118,13 +123,20 @@ def render_trend_html(
     )
 
 
+type ChurnPair = tuple[tuple[Path, Path], MetricResult]
+
+
 def read_report_data(
     html: str,
-) -> tuple[ReportProvenance, tuple[tuple[Path, Report], ...]]:
-    """Recover the provenance and complete snapshots embedded by `render_trend_html`.
+) -> tuple[
+    ReportProvenance, tuple[tuple[Path, Report], ...], tuple[ChurnPair, ...]
+]:
+    """Recover provenance, snapshots and churn embedded by `render_trend_html`.
 
     Snapshots are returned per path, validated like freshly computed reports.
-    Missing, malformed, or provenance-free data raises `ValueError`.
+    Churn is returned per adjacent `(before_path, after_path)` pair that has
+    it; a run without churn data contributes none. Missing, malformed, or
+    provenance-free data raises `ValueError`.
     """
     match = _REPORT_DATA.search(html)
     if match is None:
@@ -139,7 +151,11 @@ def read_report_data(
     runs = payload.get("runs")
     if not isinstance(runs, list):
         raise _malformed("runs must be a list")
-    return provenance, tuple(pair for run in runs for pair in _read_run(run))
+    return (
+        provenance,
+        tuple(pair for run in runs for pair in _read_run(run)),
+        tuple(pair for run in runs for pair in _read_churn(run)),
+    )
 
 
 def _read_provenance(value: Any) -> ReportProvenance:  # noqa: ANN401 - decoded JSON
@@ -179,6 +195,35 @@ def _read_run(run: Any) -> tuple[tuple[Path, Report], ...]:  # noqa: ANN401 - de
     )
 
 
+def _read_churn(run: dict[str, Any]) -> tuple[ChurnPair, ...]:
+    # `_read_run` has already checked the run and its paths.
+    if "churn" not in run:
+        return ()
+    paths, churn = run["paths"], run["churn"]
+    if not isinstance(churn, list) or len(churn) != len(paths):
+        raise _malformed("churn must align with paths")
+    if churn and churn[0] is not None:
+        raise _malformed("the first step cannot have churn")
+    return tuple(
+        _read_churn_pair(before, after, value)
+        for (before, after), value in zip(pairwise(paths), churn[1:], strict=True)
+        if value is not None
+    )
+
+
+def _read_churn_pair(before: Any, after: Any, value: Any) -> ChurnPair:  # noqa: ANN401 - decoded JSON
+    if before is None or after is None:
+        raise _malformed("churn needs a snapshot at both adjacent steps")
+    if not isinstance(value, dict):
+        raise _malformed(f"{after}: churn must be a flat mapping")
+    try:
+        # Decoded JSON objects always have string keys.
+        result = validate_churn(cast("dict[str, object]", value))
+    except ValueError as exc:
+        raise _malformed(f"{after}: {exc}") from exc
+    return (Path(before), Path(after)), result
+
+
 def _read_entry(path: Any, snapshot: Any) -> tuple[Path, Report]:  # noqa: ANN401 - decoded JSON
     if not isinstance(path, str) or not isinstance(snapshot, dict):
         raise _malformed("each path needs one snapshot")
@@ -206,10 +251,13 @@ def _headlines(trend: AlignedTrend) -> AlignedTrend:
 
 
 def _headline_metrics() -> tuple[str, ...]:
-    return tuple(
-        f"{group}.{field}"
-        for group, fields in REPORT_HEADLINES.items()
-        for field in fields
+    return (
+        *(
+            f"{group}.{field}"
+            for group, fields in REPORT_HEADLINES.items()
+            for field in fields
+        ),
+        *(f"churn.{field}" for field in Churn.headline_fields),
     )
 
 
@@ -231,7 +279,8 @@ def _payload(
             )
         },
         "units": {
-            group: dict(fields) for group, fields in REPORT_UNITS.items()
+            **{group: dict(fields) for group, fields in REPORT_UNITS.items()},
+            "churn": dict(Churn.units),
         },
     }
 
@@ -261,6 +310,9 @@ def _run_payload(
         "comparisons": tuple(
             None if report is None else serialize_report(report)
             for report in run.comparisons
+        ),
+        "churn": tuple(
+            None if result is None else dict(result) for result in run.churn
         ),
     }
 

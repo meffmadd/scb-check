@@ -21,6 +21,8 @@ type ReportValue = int | float | None
 type MetricResult = Mapping[str, ReportValue]
 type Report = Mapping[str, MetricResult]
 type SourceLines = Mapping[Path, tuple[str, ...]]
+# One tree's ordered SLOC line texts per path relative to its root (churn input).
+type SlocTexts = Mapping[Path, tuple[str, ...]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,12 +55,17 @@ class ReportProvenance:
 
 @dataclass(frozen=True, slots=True)
 class Trend:
-    """Ordered numerical snapshots and context, without analysis IR or chart options."""
+    """Ordered numerical snapshots and context, without analysis IR or chart options.
+
+    `comparisons[i]` and `churn[i]` relate step `i` to step `i - 1` of the
+    same series; both are `None` for the first step and next to a gap.
+    """
 
     paths: tuple[Path | None, ...]
     series: tuple[TrendSeries, ...]
     snapshots: tuple[Report | None, ...]
     comparisons: tuple[Report | None, ...]
+    churn: tuple[MetricResult | None, ...]
     name: str = ""
 
 
@@ -131,6 +138,25 @@ class LineGroups:
     clone_sloc_lines_by_file: tuple[FileLineSet, ...] = ()
     ast_sloc_lines_by_file: tuple[FileLineSet, ...] = ()
     structural_sloc_lines_by_file: tuple[FileLineSet, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class FileChurn:
+    """SLOC changes for one file path paired across an earlier and a later tree.
+
+    `path` is relative to its tree root, or absolute for a file outside it.
+    `total_loc` is the file's SLOC in the later tree, or `None` when the file
+    exists only in the earlier tree. A line is added (new, replacing
+    nothing), changed (an existing line rewritten) or deleted (an existing
+    line removed): a block of `a` old lines replaced by `b` new lines is
+    `min(a, b)` changed plus `b - a` added or `a - b` deleted lines.
+    """
+
+    path: Path
+    total_loc: int | None
+    added_loc: int
+    changed_loc: int
+    deleted_loc: int
 
 
 @dataclass(frozen=True, slots=True)

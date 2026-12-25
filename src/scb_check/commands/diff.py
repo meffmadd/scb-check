@@ -8,11 +8,14 @@ from typing import Annotated, Literal
 
 import typer
 
+from scb_check.analysis.tree_diff import pair_sloc_changes
 from scb_check.commands.validation import ensure_files_parsed
 from scb_check.config import load_config
 from scb_check.logging import configure_logging
 from scb_check.pipeline import analyze
+from scb_check.reporting.comparison import compute_churn
 from scb_check.reporting.comparison import compute_diff_report
+from scb_check.reporting.comparison import render_churn
 from scb_check.reporting.comparison import render_comparison
 from scb_check.reporting.score import serialize_report
 
@@ -68,7 +71,11 @@ def diff(  # noqa: PLR0913
         ),
     ] = 0,
 ) -> None:
-    """Compare full snapshot metrics; deltas are later minus earlier, not churn."""
+    """Compare full snapshot metrics and report relative churn of the later tree.
+
+    The `diff` block's deltas are later minus earlier snapshot values, not
+    churn; the separate `churn` block measures SLOC changed between the trees.
+    """
     configure_logging(verbosity)
     try:
         config = load_config(config_path, Path.cwd())
@@ -84,6 +91,9 @@ def diff(  # noqa: PLR0913
         raise typer.Exit(code=2) from exc
 
     reports = compute_diff_report(*analyses)
+    churn = compute_churn(
+        pair_sloc_changes(analyses[0], analyses[1], tree_a, tree_b)
+    )
     context = {"tree_a": str(tree_a), "tree_b": str(tree_b)}
     if output_format == "json":
         typer.echo(
@@ -91,6 +101,7 @@ def diff(  # noqa: PLR0913
                 {
                     **context,
                     **{name: serialize_report(report) for name, report in reports.items()},
+                    "churn": dict(churn),
                 },
                 allow_nan=False,
             )
@@ -100,3 +111,4 @@ def diff(  # noqa: PLR0913
             "\n".join(f"{name}: {value}" for name, value in context.items())
         )
         typer.echo(render_comparison(reports["before"], reports["after"], reports["diff"]))
+        typer.echo(render_churn(churn))

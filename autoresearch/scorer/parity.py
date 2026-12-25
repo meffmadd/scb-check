@@ -57,7 +57,8 @@ def parity(store_dir: Path, reports: Sequence[Path]) -> dict[str, Any]:
 
 def _check(corpus: Corpus, full: Evaluation, report: Path) -> dict[str, Any]:
     html = report.read_text("utf-8")
-    provenance, snapshots = read_report_data(html)
+    # Churn is pairwise and not part of the scorer's parity check.
+    provenance, snapshots, _churn = read_report_data(html)
     payload = _payload(html)
     runs = payload["runs"]
     manifest = _matching_manifest(corpus.manifests, runs)

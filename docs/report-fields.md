@@ -2,7 +2,7 @@
 
 ## Check JSON report fields
 
-`scb-check check PATH --output-format json` returns a report object with fourteen metric groups. Each group is a flat object of numerical values or `null`, with no `data` wrapper or flat compatibility aliases.
+`scb-check check PATH --output-format json` returns a report object with fourteen metric groups. [Churn fields](#churn-fields), which measure one tree against another, are not among them. Each group is a flat object of numerical values or `null`, with no `data` wrapper or flat compatibility aliases.
 
 | Metric group | Result fields | Headline fields |
 | --- | --- | --- |
@@ -61,9 +61,35 @@ For per-entity counting, availability, and provenance, follow the implementation
 - `tree_a`, `tree_b`: resolved directory paths, separate from measurements.
 - `before`, `after`: each preserves the complete [check JSON report structure](#check-json-report-fields).
 - `diff`: the same metric groups and fields with signed differences, including zeros, without per-field delta suffixes. Dotted syntax fields cover the sorted language union; only absent per-language counts contribute zero for subtraction. The snapshots remain unchanged and equal standalone check JSON with identical settings.
+- `churn`: relative code churn between the two trees, described [below](#churn-fields).
 
 If either operand is `null`, its difference is `null`, including two null operands. Missing required groups or fields are report-contract errors, not zeros. The comparison key is `diff`; there is no `delta` alias.
 
 Scores and score deltas use fractional units in JSON. A score changing from `0.20` to `0.15` has delta `-0.05`. Human output displays scores as percentages and their differences as percentage points (`-5.00 percentage points`), not relative percentage changes. Counts and masses retain their existing units. Human output labels unavailable values explicitly rather than displaying them as zero.
+
+### Churn fields
+
+`churn` is a flat object of a rework share, the relative code churn measures M1, M2, M3, and M7 of Nagappan & Ball (2005), and their counts. Every SLOC line touched between the two trees is added (new, replacing nothing), changed (an existing line rewritten), or deleted (an existing line removed). `diff` reports it as a top-level object, and HTML reports plot it between neighboring steps. Unlike `diff`, which subtracts two reports and pairs no files, `churn` pairs files by path relative to each tree root and compares their SLOC lines. `TREE_A` is the baseline and `TREE_B` the new version; swapping them does not negate the values.
+
+| Field | Meaning | Unit |
+| --- | --- | --- |
+| `rework_share` | `(changed_loc + deleted_loc) / (added_loc + changed_loc + deleted_loc)`: share of touched lines that rewrote or removed existing code | fraction |
+| `churned_loc_share` | M1: `churned_loc / total_loc` | fraction |
+| `deleted_loc_share` | M2: `deleted_loc / total_loc` | fraction |
+| `files_churned_share` | M3: `files_churned / file_count` | fraction |
+| `churned_to_deleted_ratio` | M7: `churned_loc / deleted_loc` | ratio |
+| `total_loc` | SLOC in `TREE_B`; equals `after.verbosity.total_loc` | lines |
+| `churned_loc` | `added_loc + changed_loc`, the paper's churned LOC | lines |
+| `added_loc` | New SLOC that replace nothing | lines |
+| `changed_loc` | Existing SLOC that were rewritten | lines |
+| `deleted_loc` | Existing SLOC that were removed | lines |
+| `file_count` | Files in `TREE_B`; equals `after.verbosity.files_scanned` | files |
+| `files_churned` | `TREE_B` files with any added, changed, or deleted SLOC | files |
+
+`rework_share` is the declared headline field, which HTML reports plot by default: `0` when a step only appends, `1` when it only rewrites or removes. It is this tool's ratio of the three counts; in the paper's terms its denominator is the "lines worked on" (churned plus deleted LOC). Unlike M1 it does not depend on the size of the later tree. M1, M2, M3, and M7 are supporting fields. `rework_share` and `files_churned_share` lie within `[0, 1]`; `deleted_loc_share` can exceed `1`. Undefined ratios are `null`, never `0` or infinity: `rework_share` when no line was added, changed, or deleted, M1 and M2 when `total_loc` is `0`, M3 when `file_count` is `0`, and M7 when `deleted_loc` is `0`. Identical trees give zero counts, `0.0` for M1–M3, and `null` for `rework_share` and M7. Human `diff` output prints these rows after the comparison table, with fractions as percentages.
+
+`churn` is not a `Report` metric group: it is absent from check JSON, from `before`, `after`, and `diff`, and from the `snapshots` and `comparisons` embedded in HTML reports. An HTML report instead plots it as a separate `churn` group of `churn.<field>` series after the snapshot groups, and embeds it as each run's `churn` list, aligned with the steps: an object with these fields at a step whose own and previous declared step both have a snapshot, `null` elsewhere, including the first step. Each object equals the `churn` of `scb-check diff` for that pair of directories with the same settings. See [plot reports](cli.md#plot-reports).
+
+Line comparison, rename handling, the treatment of added, removed, and unparsable files, and the measures not implemented are canonical in the [`Churn` docstrings](../src/scb_check/metrics/churn.py).
 
 See the [CLI reference](cli.md) for input handling and exit codes, and [metric interpretation](metrics.md) for what changes do and do not mean.

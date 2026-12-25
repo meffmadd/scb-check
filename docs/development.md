@@ -14,8 +14,8 @@ To introduce or change a measurement, follow [Add or extend a metric](adding-a-m
 
 - `scb-check check PATH` reports human-readable flags or JSON scores.
 - `scb-check rule RULE_ID` prints bundled `ast-grep` YAML or structural rule metadata.
-- `scb-check diff TREE_A TREE_B` reports before/after/signed metric deltas between directories.
-- `scb-check report PATH...` creates offline HTML plots of each metric's headline values (every field with `--full`) with trend summaries; see [CLI options and defaults](cli.md#plot-reports).
+- `scb-check diff TREE_A TREE_B` reports before/after/signed metric deltas between directories, plus relative code churn from SLOC lines paired by file path.
+- `scb-check report PATH...` creates offline HTML plots of each metric's headline values (every field with `--full`) and of relative code churn between neighboring steps, with trend summaries; see [CLI options and defaults](cli.md#plot-reports).
 
 Implemented analysis paths:
 
@@ -29,6 +29,7 @@ Implemented analysis paths:
 - Parser `SLOC` accounting shared by verbosity, clone line counts, and rule spans.
 - One full `pipeline.analyze()` workflow using the shared source reader and source indexes for check, diff, and report.
 - Data-only grouped reports, metric-owned calculations and units, and pure nullable snapshot comparison including dotted per-language syntax counts.
+- Churn rework share and relative code churn (M1, M2, M3, M7 of Nagappan & Ball) for `diff` and between neighboring report steps, from per-file pairing of retained SLOC line texts.
 - Duplicate-structure detection by normalized AST hashing for all supported languages.
 - Bundled Python `ast-grep` slop patterns, plus optional local rules from `SCB_CHECK_EXTRA_SLOP_RULES`.
 - Structural rules over `ProjectIR`; the current bundled Python rules are `trivial-wrapper` and opt-in `low-use-short-function`.
@@ -58,16 +59,17 @@ Implemented analysis paths:
 | C3 member lookup and possible implementation sets | `src/scb_check/tree_walking/members.py`; receiver details in `languages/python/uses.py` |
 | Language parser configs | `src/scb_check/tree_walking/languages/` |
 | Clone detection | `src/scb_check/analysis/clones.py` |
+| Churn file pairing and per-file churn facts | `src/scb_check/analysis/tree_diff.py` (`sloc_texts`, `pair_sloc_texts`, `pair_sloc_changes`) |
 | Shared source IO and parse warnings | `src/scb_check/analysis/source.py` |
 | Full snapshot analysis and source indexing | `src/scb_check/pipeline.py` |
 | Snapshot composition and serialization | `src/scb_check/reporting/score.py` |
 | Metric contract | `src/scb_check/metrics/base.py` (`Metric`) |
-| Metric calculations, fields, and units | `src/scb_check/metrics/verbosity.py`, `erosion.py`, `cog_erosion.py`, `syntax.py`, `cbo.py`, `rfc.py`, `mpc.py`, `callers.py`, `dac.py`, `cic.py`, `ric.py`, `ca.py`, `ce.py`, `module_dependencies.py`, `units.py` |
+| Metric calculations, fields, and units | `src/scb_check/metrics/verbosity.py`, `erosion.py`, `cog_erosion.py`, `syntax.py`, `cbo.py`, `rfc.py`, `mpc.py`, `callers.py`, `dac.py`, `cic.py`, `ric.py`, `ca.py`, `ce.py`, `module_dependencies.py`, `churn.py` (pairwise), `units.py` |
 | Shared Ca/Ce policy and immutable projection | `src/scb_check/metrics/categories.py` (class-bearing module membership, static directed method/field dependencies, category availability) |
 | Shared metric arithmetic | `src/scb_check/metrics/_mass.py` (erosion), `_counts.py` (measured-count sum/mean/max) |
-| Report comparison and summary rendering | `src/scb_check/reporting/comparison.py` |
+| Report comparison, churn composition, and summary rendering | `src/scb_check/reporting/comparison.py` |
 | Shared unit-aware text formatting | `src/scb_check/reporting/formatting.py` |
-| Aligned report composition | `src/scb_check/reporting/trend.py` (`build_aligned_trend`, caller-supplied snapshot loader; `build_trend` for positional library inputs) |
+| Aligned report composition | `src/scb_check/reporting/trend.py` (`build_aligned_trend`, caller-supplied snapshot and churn loaders; `build_trend` for positional library inputs) |
 | HTML data/plot preparation and Jinja rendering | `src/scb_check/reporting/plot.py` |
 | HTML chart layout, source-directory disclosure, and JSON embedding | `src/scb_check/reporting/templates/report.html.jinja` |
 | Plotly charts and hover | `src/scb_check/reporting/static/plot.js` |
@@ -75,7 +77,7 @@ Implemented analysis paths:
 | `ast-grep` integration | `src/scb_check/analysis/astgrep.py` and `src/scb_check/resources/slop_rules/` |
 | Structural rule behavior | `src/scb_check/rules/` |
 | JSON scores or human rendering | `src/scb_check/reporting/` |
-| Shared `AnalysisResult`, finding records, and report mapping aliases | `src/scb_check/models.py` |
+| Shared `AnalysisResult`, finding records, `FileChurn`, and report mapping aliases | `src/scb_check/models.py` |
 
 ## Extending retained entity facts
 
@@ -147,11 +149,26 @@ Pay special attention to:
 4. Add CLI coverage in `tests/test_diff_cli.py`: standalone-check parity plus independently known positive, negative, and zero differences, argument reversal, language additions/removals, exits, and stderr. Cover read-only behavior, fresh serialization, null propagation, and malformed report contracts at the public reporting seam where real-source CLI fixtures cannot produce them.
 5. Check observable unit formatting: fractional JSON scores and differences, human percentages and percentage points, count/mass units, explicit unavailable values, and visible zero differences. Retain location-level human check findings.
 
-`diff` runs two independent full analyses with one configuration and equal options. Preserve walker exclusions and independent parse-failure handling, without file pairing or source rereading. Monkeypatch `scb_check.pipeline.run_sg` for controlled tooling output. This reporting contract does not implement churn or a quality gate.
+`diff` runs two independent full analyses with one configuration and equal options. Preserve walker exclusions and independent parse-failure handling; the `before` / `after` / `diff` reports pair no files and reread no source. Monkeypatch `scb_check.pipeline.run_sg` for controlled tooling output. `diff` has no quality gate.
+
+## Extending churn
+
+Relative code churn is the one pairwise measurement: `analysis/tree_diff.py` projects a finished analysis to its SLOC line texts (`sloc_texts`) and pairs two projections into `FileChurn` facts (`pair_sloc_texts`; `pair_sloc_changes` composes both for `diff`), `metrics/churn.py` computes the headline rework share and the supporting M1, M2, M3, and M7, and `reporting/comparison.py` composes and renders the result. `diff` adds it as the top-level `churn` object; `report` computes it for each adjacent pair of steps through the churn loader passed to `build_aligned_trend` and plots it as `churn.<field>` series. The [architecture guide](architecture.md#report-comparison-interface) describes the boundaries; the [`Churn` docstrings](../src/scb_check/metrics/churn.py) own the counting conventions.
+
+- Keep it out of `compute_report` and `compute_diff_report`; check JSON, `before` / `after` / `diff`, and the snapshots and comparisons embedded in HTML reports do not contain it. Reports carry it as a separate series family and as each run's embedded `churn` list.
+- Pair from the SLOC line sets and source lines the analyses already retain, without rereading source, re-parsing, or reading Git history.
+- Keep `rework_share` defined by the three line counts alone, (changed + deleted) / (added + changed + deleted), so it stays independent of tree size.
+- Count a changed line once, as changed, never also as deleted. Return `null` for undefined ratios rather than `0` or infinity.
+- Keep `churn.total_loc` and `churn.file_count` equal to `after.verbosity.total_loc` and `after.verbosity.files_scanned`.
+- In reports, measure a step only against the previous declared step of the same series. Do not bridge a missing snapshot to an earlier one: the first step, a missing snapshot's step, and the step after it have `None` churn, never zero. Churn series have no adjacent differences.
+- Keep report parity with `diff`: the churn at a step equals the `churn` of `scb-check diff PREVIOUS CURRENT` with the same configuration and flags, through the same code path.
+- Under `--reuse`, take embedded churn only for exactly the same `(before, after)` path pair. Otherwise analyse the paths whose projection is missing and compute churn, rather than showing a gap.
+- Retain only each snapshot's `sloc_texts` projection across snapshots for churn, never the whole analysis.
+- Cover the measures with known-value cases in `tests/metrics/test_churn.py` and the CLI output, parity, and argument order in `tests/test_diff_cli.py`. Cover report churn (`diff` parity, first-step and missing-snapshot gaps, and which directories `--reuse` analyses) in `tests/test_report_cli.py`, and its alignment, validation, and embedded data in `tests/reporting/test_trend.py` and `test_plot.py`.
 
 ## Extending ordered HTML reporting
 
-Keep path/config validation, analysis, and atomic output IO in `commands/report.py`. Both CLI input forms feed `build_aligned_trend`, which consumes ordered steps, named `SnapshotSeries` paths and a loader returning ordinary reports. `build_trend` offers a single-series library convenience. The builders preserve repetitions, delegate adjacent differences to `compare_reports`, and never bridge omitted steps. Shared presentation contracts are immutable `AlignedTrend`, `Trend` and `TrendSeries` in `models.py`. Manifest syntax and single-/multi-series examples are canonical in the [CLI reference](cli.md#plot-reports). Retain numerical snapshots as report data rather than analysis IRs. Add fields through existing `compute_report` composition and the metric's declared `units` / `headline_fields`, which `score.py` reads from its group-to-class mapping, not through a plotting registry or renderer-side measurement calculation.
+Keep path/config validation, analysis, and atomic output IO in `commands/report.py`. Both CLI input forms feed `build_aligned_trend`, which consumes ordered steps, named `SnapshotSeries` paths, a loader returning ordinary reports, and an optional churn loader (see [Extending churn](#extending-churn)). `build_trend` offers a single-series library convenience. The builders preserve repetitions, delegate adjacent differences to `compare_reports`, and never bridge omitted steps. Shared presentation contracts are immutable `AlignedTrend`, `Trend` and `TrendSeries` in `models.py`. Manifest syntax and single-/multi-series examples are canonical in the [CLI reference](cli.md#plot-reports). Retain numerical snapshots as report data, plus SLOC line text projections for churn, rather than analysis IRs. Add fields through existing `compute_report` composition and the metric's declared `units` / `headline_fields`, which `score.py` reads from its group-to-class mapping, not through a plotting registry or renderer-side measurement calculation.
 
 Use `tests/test_report_cli.py` for known-source standalone-check/diff parity, shared configuration/flags, unusable inputs, exit codes, atomic publication failures, recorded provenance, and `--reuse` (which directories are analysed, provenance refusals, damaged previous reports), and `--jobs` parity. Monkeypatches do not reach report worker processes, so the file's `_invoke` helper runs in-process with `--jobs 1` unless a test passes `--jobs`; parallel tests use `--disable-sg` and compare artifacts against `--jobs 1`. Use `tests/reporting/test_trend.py` and `test_plot.py` for complete field coverage across series, explicit step alignment, missing middle snapshots, nullable deltas, units, safe embedded JSON, accessible chart labels, Kendall coefficients and summary numbers in the embedded data, and a single collapsed source-directory list without per-plot tables. Default rendering includes every declared headline plot, including all-unavailable ones; `full=True` includes every field's plot. Assert meaning rather than full-document layouts or call order.
 

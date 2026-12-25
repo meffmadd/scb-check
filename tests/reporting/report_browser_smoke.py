@@ -267,7 +267,8 @@ def check_all_metrics_shown(page: Any, trend: Trend | AlignedTrend) -> None:  # 
 def check_metric_groups(page: Any, trend: Trend) -> None:  # noqa: ANN401
     """Native disclosures collapse whole groups and preserve chart sizing on reopen."""
     groups = page.locator("details.metric-group")
-    assert groups.count() == 14
+    # Fourteen snapshot metric groups plus the churn group.
+    assert groups.count() == 15
     group = page.locator("#metric-group-syntax")
     summary = group.locator("summary")
     chart_id = plot_id(trend, "syntax.python.node_count")

@@ -124,7 +124,7 @@ def test_diff_compares_full_check_reports(trees: tuple[Path, Path]) -> None:
 
     payload = _json_diff(trees)
 
-    assert payload.keys() == {"tree_a", "tree_b", "before", "after", "diff"}
+    assert payload.keys() == {"tree_a", "tree_b", "before", "after", "diff", "churn"}
     assert payload["tree_a"] == str(tree_a.resolve())
     assert payload["tree_b"] == str(tree_b.resolve())
     assert payload["before"] == _json_check(tree_a)
@@ -931,6 +931,10 @@ def test_diff_warns_and_skips_failures_independently(
         assert payload[group]["verbosity"]["files_scanned"] == (1 if side == failed_side else 2)
     assert payload["diff"]["verbosity"]["files_scanned"] == (1 if failed_side == 0 else -1)
     assert payload["diff"]["verbosity"]["total_loc"] == (1 if failed_side == 0 else -1)
+    # The unparsed side lacks the file, so churn sees it as added or removed.
+    churn = payload["churn"]
+    assert (churn["churned_loc"], churn["deleted_loc"]) == ((1, 0) if failed_side == 0 else (0, 1))
+    assert churn["files_churned"] == (1 if failed_side == 0 else 0)
 
 
 @pytest.mark.parametrize("invalid_side", [0, 1])
@@ -1096,3 +1100,192 @@ def test_diff_rejects_invalid_options(
     assert result.exit_code == 2
     assert result.stderr
     assert result.stdout == ""
+
+
+_CHURN_FIELDS = (
+    "rework_share",
+    "churned_loc_share", "deleted_loc_share", "files_churned_share",
+    "churned_to_deleted_ratio", "total_loc", "churned_loc",
+    "added_loc", "changed_loc", "deleted_loc",
+    "file_count", "files_churned",
+)
+
+
+def _write_tree(tree: Path, files: dict[str, str]) -> None:
+    for name, text in files.items():
+        path = tree / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+
+def _counts(churn: dict[str, Any]) -> tuple[int, int, int, int, int]:
+    return (
+        churn["total_loc"], churn["churned_loc"], churn["deleted_loc"],
+        churn["file_count"], churn["files_churned"],
+    )
+
+
+_THREE = "a = 1\nx = 1\ny = 2\nz = 3\nc = 3\n"
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "counts", "split"),
+    [
+        pytest.param(
+            {"a.py": "x = 1\n"}, {"a.py": "x = 1\ny = 2\nz = 3\n"},
+            (3, 2, 0, 1, 1), (2, 0), id="pure-addition",
+        ),
+        pytest.param(
+            {"a.py": "x = 1\ny = 2\nz = 3\n"}, {"a.py": "x = 1\n"},
+            (1, 0, 2, 1, 1), (0, 0), id="pure-deletion",
+        ),
+        pytest.param(
+            {"a.py": "x = 1\ny = 2\n"}, {"a.py": "x = 1\ny = 3\n"},
+            (2, 1, 0, 1, 1), (0, 1), id="changed-line-is-churned-only",
+        ),
+        pytest.param(
+            {"a.py": "a = 1\nb = 2\nc = 3\n"}, {"a.py": _THREE},
+            (5, 3, 0, 1, 1), (2, 1), id="one-replaced-by-three",
+        ),
+        pytest.param(
+            {"a.py": _THREE}, {"a.py": "a = 1\nb = 2\nc = 3\n"},
+            (3, 1, 2, 1, 1), (0, 1), id="three-replaced-by-one",
+        ),
+        pytest.param(
+            {"a.py": "x = 1\n"}, {"a.py": "x = 1\n", "b.py": "y = 1\nz = 2\n"},
+            (3, 2, 0, 2, 1), (2, 0), id="added-file",
+        ),
+        pytest.param(
+            {"a.py": "x = 1\n", "b.py": "y = 1\nz = 2\n"}, {"a.py": "x = 1\n"},
+            (1, 0, 2, 1, 0), (0, 0), id="removed-file",
+        ),
+        pytest.param(
+            {"pkg/a.py": "x = 1\ny = 2\n"}, {"other/a.py": "x = 1\ny = 2\n"},
+            (2, 2, 2, 1, 1), (2, 0), id="moved-file",
+        ),
+        pytest.param(
+            {"a.py": "if x:\n    y = 1\n"}, {"a.py": "if x:\n        y = 1\n"},
+            (2, 1, 0, 1, 1), (0, 1), id="indentation-only",
+        ),
+        pytest.param(
+            {"a.ts": "const x = 1;\n"}, {"a.ts": "const x = 2;\nconst y = 3;\n"},
+            (2, 2, 0, 1, 1), (1, 1), id="typescript",
+        ),
+    ],
+)
+def test_churn_counts_added_changed_and_deleted_sloc(
+    trees: tuple[Path, Path],
+    before: dict[str, str],
+    after: dict[str, str],
+    counts: tuple[int, int, int, int, int],
+    split: tuple[int, int],
+) -> None:
+    """A changed line is churned once; deletions are only the surplus of old lines."""
+    _write_tree(trees[0], before)
+    _write_tree(trees[1], after)
+    payload = _json_diff(trees)
+    churn = payload["churn"]
+
+    assert tuple(churn) == _CHURN_FIELDS
+    assert _counts(churn) == counts
+    total, churned, deleted, file_count, files_churned = counts
+    assert churn["churned_loc_share"] == churned / total
+    assert churn["deleted_loc_share"] == deleted / total
+    assert churn["files_churned_share"] == files_churned / file_count
+    assert churn["churned_to_deleted_ratio"] == (churned / deleted if deleted else None)
+    added, changed = split
+    assert (churn["added_loc"], churn["changed_loc"]) == split
+    assert churned == added + changed
+    assert churn["rework_share"] == (changed + deleted) / (added + changed + deleted)
+    assert churn["total_loc"] == payload["after"]["verbosity"]["total_loc"]
+    assert churn["file_count"] == payload["after"]["verbosity"]["files_scanned"]
+
+
+@pytest.mark.parametrize("edit", ["identical", "comments-blanks-docstrings"])
+def test_churn_ignores_lines_that_are_not_sloc(
+    trees: tuple[Path, Path], edit: str,
+) -> None:
+    """Identical SLOC sequences have zero churn and an undefined churned/deleted ratio."""
+    source = "def f():\n    return 1\n"
+    _write_tree(trees[0], {"a.py": source})
+    _write_tree(trees[1], {"a.py": (
+        source if edit == "identical"
+        else '"""Module doc."""\n# note\n\ndef f():\n    """Doc."""\n\n    return 1\n# end\n'
+    )})
+
+    churn = _json_diff(trees)["churn"]
+
+    assert churn == {
+        "rework_share": None,
+        "churned_loc_share": 0.0, "deleted_loc_share": 0.0,
+        "files_churned_share": 0.0, "churned_to_deleted_ratio": None,
+        "total_loc": 2, "churned_loc": 0,
+        "added_loc": 0, "changed_loc": 0, "deleted_loc": 0,
+        "file_count": 1, "files_churned": 0,
+    }
+
+
+def test_churn_against_zero_sloc_later_tree_has_undefined_loc_shares(
+    trees: tuple[Path, Path],
+) -> None:
+    """Without later-tree SLOC, the LOC shares are null rather than zero or infinite."""
+    _write_tree(trees[0], {"a.py": "x = 1\n"})
+    _write_tree(trees[1], {"a.py": "# nothing left\n"})
+
+    assert _json_diff(trees)["churn"] == {
+        "rework_share": 1.0,
+        "churned_loc_share": None, "deleted_loc_share": None,
+        "files_churned_share": 1.0, "churned_to_deleted_ratio": 0.0,
+        "total_loc": 0, "churned_loc": 0,
+        "added_loc": 0, "changed_loc": 0, "deleted_loc": 1,
+        "file_count": 1, "files_churned": 1,
+    }
+
+
+def test_churn_is_not_symmetric_when_trees_swap(trees: tuple[Path, Path]) -> None:
+    """The later tree is the measured version; swapping exchanges added and deleted roles."""
+    _write_tree(trees[0], {"a.py": "a = 1\nb = 2\nc = 3\n", "gone.py": "g = 1\n"})
+    _write_tree(trees[1], {"a.py": _THREE, "new.py": "n = 1\nm = 2\n"})
+
+    forward = _json_diff(trees)["churn"]
+    backward = _json_diff(trees[::-1])["churn"]
+
+    assert _counts(forward) == (7, 5, 1, 2, 2)
+    assert _counts(backward) == (4, 2, 4, 2, 2)
+    assert forward["churned_to_deleted_ratio"] == 5.0
+    assert backward["churned_to_deleted_ratio"] == 0.5
+    assert (forward["added_loc"], forward["changed_loc"]) == (4, 1)
+    assert (backward["added_loc"], backward["changed_loc"]) == (1, 1)
+    assert (forward["rework_share"], backward["rework_share"]) == (2 / 6, 5 / 6)
+
+
+def test_churn_leaves_snapshot_reports_and_check_unchanged(
+    trees: tuple[Path, Path],
+) -> None:
+    """Churn is a separate pairwise block; snapshot reports keep standalone-check parity."""
+    _write_tree(trees[0], {"a.py": "x = 1\n", "b.ts": "const b = 1;\n"})
+    _write_tree(trees[1], {"a.py": "x = 2\n", "c.rs": "fn c() {}\n"})
+
+    payload = _json_diff(trees)
+
+    assert payload.keys() == {"tree_a", "tree_b", "before", "after", "diff", "churn"}
+    for side, tree in zip(("before", "after"), trees, strict=True):
+        assert payload[side] == _json_check(tree)
+        assert "churn" not in payload[side]
+    assert "churn" not in payload["diff"]
+    assert payload["churn"]["file_count"] == payload["after"]["verbosity"]["files_scanned"] == 2
+    assert payload["churn"]["total_loc"] == payload["after"]["verbosity"]["total_loc"]
+    assert (payload["churn"]["churned_loc"], payload["churn"]["deleted_loc"]) == (2, 1)
+
+
+def test_churn_human_output_lists_churn_fields(trees: tuple[Path, Path]) -> None:
+    """Human diff output names every churn field after the comparison."""
+    _write_tree(trees[0], {"a.py": "x = 1\n"})
+    _write_tree(trees[1], {"a.py": "x = 2\n"})
+
+    result = _invoke_diff(trees)
+
+    assert result.exit_code == 0, result.output
+    assert "verbosity.score" in result.stdout
+    for field in _CHURN_FIELDS:
+        assert f"churn.{field}" in result.stdout

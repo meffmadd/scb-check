@@ -52,6 +52,8 @@ Explicitly compose the metric in [`reporting.score.compute_report`](../src/scb_c
 
 Update required-field/group validation and comparison coverage for the schema. Keep fields flat and numerical; preserve explicit nulls through independent-snapshot subtraction. Metric code stays independent of reporting and source IO. See the [report-comparison interface](architecture.md#report-comparison-interface) for ownership.
 
+A measurement of one tree against another, such as [`Churn`](../src/scb_check/metrics/churn.py), is not a snapshot group: it stays out of `compute_report` and `compute_diff_report`. `diff` reports it beside the snapshot reports, and `report` plots it as a separate series family between neighboring steps. See [Extending churn](development.md#extending-churn).
+
 ## 5. Update documentation
 
 Update the [JSON reference](report-fields.md) for fields, headline fields, units, and aggregation. Add or adjust the implementation link in the [metric index](metrics.md). Update CLI/configuration reference only if those interfaces change.

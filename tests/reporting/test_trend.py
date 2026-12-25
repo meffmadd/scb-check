@@ -4,8 +4,11 @@ from typing import cast
 
 import pytest
 
+from scb_check.metrics.churn import Churn
 from scb_check.models import AnalysisResult
+from scb_check.models import FileChurn
 from scb_check.models import Flags
+from scb_check.models import MetricResult
 from scb_check.models import Report
 from scb_check.models import ReportValue
 from scb_check.models import SnapshotSeries
@@ -53,6 +56,7 @@ def test_ordered_values_and_adjacent_changes_cover_complete_reports() -> None:
         ),
         "syntax.rust.node_count",
         "syntax.rust.tree_count",
+        *(f"churn.{field}" for field in Churn.units),
     }
     assert trend.snapshots == tuple(reports)
     assert trend.comparisons == (
@@ -65,7 +69,8 @@ def test_ordered_values_and_adjacent_changes_cover_complete_reports() -> None:
         comparison = compare_reports(reports[index - 1], snapshot)
         for item in trend.series:
             group, _, field = item.metric.partition(".")
-            assert item.differences[index] == comparison[group].get(field)
+            # Churn is no report group, so its differences stay unavailable.
+            assert item.differences[index] == comparison.get(group, {}).get(field)
     assert (
         build_trend(paths, lambda _path: reports[0]).series[0].metric
         == "verbosity.score"
@@ -176,3 +181,138 @@ def test_retained_context_is_read_only_and_independent_of_loader() -> None:
         cast(
             "MutableMapping[str, ReportValue]", trend.snapshots[0]["verbosity"]
         )["score"] = 7
+
+
+def _empty_report() -> dict[str, dict[str, ReportValue]]:
+    return serialize_report(compute_report(AnalysisResult(Flags(), {}, ProjectIR())))
+
+
+def _churn(churned: int) -> dict[str, ReportValue]:
+    changes = (FileChurn(Path("m.py"), 10, 0, churned, 0),)
+    return dict(Churn().compute(changes))
+
+
+def test_churn_relates_each_step_to_its_previous_step() -> None:
+    """The first step has no churn; later steps carry what the loader measured."""
+    paths = (Path("a"), Path("b"), Path("b"))
+    measured = {
+        (Path("a"), Path("b")): _churn(4),
+        (Path("b"), Path("b")): _churn(0),
+    }
+    trend = build_trend(
+        paths, lambda _path: _empty_report(), lambda *pair: measured[pair]
+    )
+    series = {item.metric: item for item in trend.series}
+
+    assert trend.churn == (None, measured[paths[0], paths[1]], measured[paths[1], paths[2]])
+    assert series["churn.churned_loc"].values == (None, 4, 0)
+    assert series["churn.churned_loc_share"].values == (None, 0.4, 0.0)
+    assert series["churn.rework_share"].values == (None, 1.0, None)
+    assert series["churn.churned_to_deleted_ratio"].values == (None, None, None)
+
+
+def test_gaps_interrupt_churn_on_both_sides_without_bridging() -> None:
+    """A missing snapshot leaves its neighbours without churn; earlier steps are not paired."""
+    asked: list[tuple[Path, Path]] = []
+
+    def load_churn(before: Path, after: Path) -> MetricResult:
+        asked.append((before, after))
+        return _churn(1)
+
+    trend = build_aligned_trend(
+        ("1", "2", "3", "4", "5"),
+        (SnapshotSeries("gap", (Path("a"), Path("b"), None, Path("d"), Path("e"))),),
+        lambda _path: _empty_report(),
+        load_churn,
+    )
+    (run,) = trend.trends
+    assert sorted(asked) == [(Path("a"), Path("b")), (Path("d"), Path("e"))]
+    assert [result is not None for result in run.churn] == [False, True, False, False, True]
+    churned = next(item for item in run.series if item.metric == "churn.churned_loc")
+    assert churned.values == (None, 1, None, None, 1)
+
+
+def test_without_churn_loader_every_churn_value_is_unavailable() -> None:
+    """Library callers without a churn source still get aligned, empty churn series."""
+    trend = build_trend((Path("a"), Path("b")), lambda _path: _empty_report())
+    assert trend.churn == (None, None)
+    churn_series = [item for item in trend.series if item.metric.startswith("churn.")]
+    assert len(churn_series) == len(Churn.units)
+    assert all(item.values == (None, None) for item in churn_series)
+
+
+def test_churn_series_follow_snapshot_series_with_units_and_no_differences() -> None:
+    """Churn is already a between-step measure, so it is never subtracted again."""
+    trend = build_trend(
+        (Path("a"), Path("b"), Path("c")),
+        lambda _path: _empty_report(),
+        lambda _before, after: _churn(3 if after == Path("b") else 7),
+    )
+    metrics = [item.metric for item in trend.series]
+    first_churn = metrics.index("churn.rework_share")
+    assert all(not metric.startswith("churn.") for metric in metrics[:first_churn])
+    churn_series = trend.series[first_churn:]
+    assert [item.metric for item in churn_series] == [f"churn.{field}" for field in Churn.units]
+    assert [item.unit for item in churn_series] == list(Churn.units.values())
+    assert all(item.differences == (None, None, None) for item in churn_series)
+    assert churn_series[6].metric == "churn.churned_loc"
+    assert churn_series[6].values == (None, 3, 7)
+
+
+def test_churn_leaves_snapshot_series_and_comparisons_unchanged() -> None:
+    """Adding churn changes only churn: snapshots, comparisons and their series stay equal."""
+    reports = {}
+    for name, score in (("a", 0.1), ("b", 0.3)):
+        report = _empty_report()
+        report["verbosity"]["score"] = score
+        reports[Path(name)] = report
+    paths = (Path("a"), Path("b"))
+    without = build_trend(paths, reports.__getitem__)
+    with_churn = build_trend(paths, reports.__getitem__, lambda *_pair: _churn(2))
+
+    assert with_churn.snapshots == without.snapshots
+    assert with_churn.comparisons == without.comparisons
+    assert with_churn.paths == without.paths
+    assert with_churn.series[: -len(Churn.units)] == without.series[: -len(Churn.units)]
+    assert all("churn" not in snapshot for snapshot in with_churn.snapshots if snapshot)
+
+
+def _with(**changes: object) -> dict[str, object]:
+    return {**_churn(1), **changes}
+
+
+@pytest.mark.parametrize(
+    ("result", "diagnostic"),
+    [
+        ({key: value for key, value in _churn(1).items() if key != "total_loc"}, "total_loc"),
+        (_with(extra=1), "extra"),
+        (_with(churned_loc=True), "churn.churned_loc"),
+        (_with(churned_loc_share=float("nan")), "churn.churned_loc_share"),
+        (_with(deleted_loc_share=float("inf")), "churn.deleted_loc_share"),
+        (_with(total_loc="10"), "churn.total_loc"),
+    ],
+)
+def test_invalid_churn_results_are_rejected(
+    result: dict[str, object], diagnostic: str
+) -> None:
+    """Loader output must be exactly the declared churn fields with finite numbers."""
+    with pytest.raises(ValueError, match=diagnostic):
+        build_trend(
+            (Path("a"), Path("b")),
+            lambda _path: _empty_report(),
+            lambda *_pair: cast("MetricResult", result),
+        )
+
+
+def test_retained_churn_is_read_only_and_independent_of_loader() -> None:
+    """A mutable churn result cannot change an already built trend."""
+    result = _churn(2)
+    trend = build_trend(
+        (Path("a"), Path("b")), lambda _path: _empty_report(), lambda *_pair: result
+    )
+    result["churned_loc"] = 99
+    retained = trend.churn[1]
+    assert retained is not None
+    assert retained["churned_loc"] == 2
+    with pytest.raises(TypeError):
+        cast("MutableMapping[str, ReportValue]", retained)["churned_loc"] = 7
